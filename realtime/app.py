@@ -8337,6 +8337,175 @@ def _niwat_futures_mark_price(symbol: str) -> float:
         raise ValueError("INVALID_FUTURES_MARK_PRICE")
     return price
 
+
+NIWAT_FUTURES_SCAN_LOCK = threading.Lock()
+NIWAT_FUTURES_SCAN_CACHE = {"at": 0.0, "payload": None}
+NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME = 10_000_000.0
+NIWAT_FUTURES_SCAN_MAX_PAIRS = 120
+
+def _niwat_usdm_futures_scanner(refresh: int = 0):
+    """Discover and score active Binance USD-M USDT perpetuals only; never use Spot data."""
+    now = time.time()
+    with NIWAT_FUTURES_SCAN_LOCK:
+        cached = NIWAT_FUTURES_SCAN_CACHE.get("payload")
+        if cached and now - float(NIWAT_FUTURES_SCAN_CACHE.get("at") or 0) < 20 and not refresh:
+            result = dict(cached)
+            result["cacheAgeSeconds"] = round(now - float(NIWAT_FUTURES_SCAN_CACHE["at"]), 1)
+            return result
+
+        base = "https://fapi.binance.com"
+        session = requests.Session()
+        session.headers.update({"User-Agent": "BLESSING-Paper/1.0"})
+        def get_json(path, params=None):
+            response = session.get(base + path, params=params, timeout=(4, 10))
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get("code") not in (None, 0):
+                raise RuntimeError("BINANCE_USDM_API_ERROR:" + str(payload.get("code")))
+            return payload
+
+        try:
+            exchange_info = get_json("/fapi/v1/exchangeInfo")
+            ticker_rows = get_json("/fapi/v1/ticker/24hr")
+            book_rows = get_json("/fapi/v1/ticker/bookTicker")
+            if not isinstance(exchange_info, dict) or not isinstance(ticker_rows, list) or not isinstance(book_rows, list):
+                raise RuntimeError("BINANCE_USDM_INVALID_MARKET_RESPONSE")
+
+            contracts = {}
+            for contract in exchange_info.get("symbols", []):
+                symbol = str(contract.get("symbol") or "").upper()
+                if (contract.get("status") != "TRADING" or contract.get("contractType") != "PERPETUAL"
+                        or contract.get("quoteAsset") != "USDT" or not symbol.endswith("USDT")
+                        or not symbol[:-4].isalnum()):
+                    continue
+                filters = {str(x.get("filterType")): x for x in contract.get("filters", [])}
+                lot = filters.get("LOT_SIZE") or {}
+                price_filter = filters.get("PRICE_FILTER") or {}
+                min_notional = filters.get("MIN_NOTIONAL") or filters.get("NOTIONAL") or {}
+                step = float(lot.get("stepSize") or 0)
+                min_qty = float(lot.get("minQty") or 0)
+                tick = float(price_filter.get("tickSize") or 0)
+                min_notional_value = float(min_notional.get("notional") or min_notional.get("minNotional") or 5)
+                if step <= 0 or min_qty <= 0 or tick <= 0:
+                    continue
+                contracts[symbol] = {
+                    "quantityStep": step, "minQuantity": min_qty,
+                    "priceTick": tick, "minNotional": max(5.0, min_notional_value)
+                }
+
+            books = {str(x.get("symbol") or "").upper(): x for x in book_rows if isinstance(x, dict)}
+            eligible = []
+            for item in ticker_rows:
+                if not isinstance(item, dict):
+                    continue
+                symbol = str(item.get("symbol") or "").upper()
+                contract = contracts.get(symbol)
+                if not contract:
+                    continue
+                price = float(item.get("lastPrice") or 0)
+                open_price = float(item.get("openPrice") or 0)
+                quote_volume = float(item.get("quoteVolume") or 0)
+                book = books.get(symbol) or {}
+                bid = float(book.get("bidPrice") or 0)
+                ask = float(book.get("askPrice") or 0)
+                if (price <= 0 or open_price <= 0 or quote_volume < NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME
+                        or bid <= 0 or ask < bid):
+                    continue
+                spread = (ask - bid) / price * 100
+                if not math.isfinite(spread) or spread <= 0 or spread > 0.50:
+                    continue
+                eligible.append({
+                    "symbol": symbol, "exchangeSymbol": symbol, "source": "Binance USD-M Futures",
+                    "price": price, "lastPrice": price, "openPrice": open_price,
+                    "change24h": (price / open_price - 1) * 100,
+                    "quoteVolume24h": quote_volume, "quoteVolume": quote_volume,
+                    "bidPrice": bid, "askPrice": ask, "spreadPct": spread,
+                    "marketTimestamp": int(item.get("closeTime") or 0),
+                    **contract
+                })
+
+            eligible.sort(key=lambda x: x["quoteVolume24h"], reverse=True)
+            selected = eligible[:NIWAT_FUTURES_SCAN_MAX_PAIRS]
+            candle_errors = 0
+            def fetch_candles(row):
+                bars = get_json("/fapi/v1/klines", {
+                    "symbol": row["symbol"], "interval": "1m", "limit": 65
+                })
+                if not isinstance(bars, list):
+                    raise RuntimeError("BINANCE_USDM_INVALID_KLINES")
+                now_ms = int(time.time() * 1000)
+                parsed = []
+                for bar in bars:
+                    if not isinstance(bar, list) or len(bar) < 8:
+                        continue
+                    close_time = int(bar[6])
+                    if close_time >= now_ms:
+                        continue
+                    parsed.append({
+                        "openTime": int(bar[0]), "open": float(bar[1]), "high": float(bar[2]),
+                        "low": float(bar[3]), "close": float(bar[4]), "volume": float(bar[5]),
+                        "closeTime": close_time, "quoteVolume": float(bar[7])
+                    })
+                if len(parsed) < 61:
+                    raise RuntimeError("BINANCE_USDM_INSUFFICIENT_CLOSED_CANDLES")
+                return parsed
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                futures = {pool.submit(fetch_candles, row): row for row in selected}
+                for future in concurrent.futures.as_completed(futures):
+                    row = futures[future]
+                    try:
+                        bars = future.result()
+                        row.update(_altcoin_metrics(row, bars))
+                    except Exception as exc:
+                        candle_errors += 1
+                        row["candleError"] = type(exc).__name__
+                        row["rejectReason"] = "FUTURES_CANDLE_DATA_UNAVAILABLE"
+
+            selected.sort(key=lambda x: (
+                bool(x.get("trendAligned")), bool(x.get("pullbackReclaim")),
+                bool(x.get("breakoutRetest")), float(x.get("rvol") or 0),
+                float(x.get("quoteVolume24h") or 0)
+            ), reverse=True)
+            btc = next((x for x in selected if x.get("symbol") == "BTCUSDT"), {})
+            btc_m15 = float(btc.get("m15") or 0)
+            btc_m60 = float(btc.get("m60") or 0)
+            if btc.get("trendDownAligned") is True and btc_m15 < -0.08 and btc_m60 < 0:
+                btc_bias = "bearish"
+            elif btc.get("trendAligned") is True and btc_m15 > 0.08 and btc_m60 > 0:
+                btc_bias = "bullish"
+            else:
+                btc_bias = "neutral"
+            for row in selected:
+                row["btcMarketBias"] = btc_bias
+                if not row.get("candleError"):
+                    row["rejectReason"] = None if row.get("candleAgeSeconds", 999999) <= 90 else "STALE_FUTURES_CANDLES"
+
+            evaluated = sum(1 for x in selected if not x.get("candleError"))
+            payload = {
+                "status": "ok" if evaluated and len(selected) else "empty",
+                "provider": "Binance USD-M Futures", "exchange": "Binance USD-M Futures",
+                "market": "USD_M_PERPETUAL", "scanned": len(eligible), "evaluated": evaluated,
+                "candidateCount": len(selected), "candleErrors": candle_errors,
+                "btcMarketBias": btc_bias, "candidates": selected,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+                "metricsSource": "Binance USD-M Futures exchangeInfo + 24h ticker + bookTicker + closed 1m klines",
+                "coverage": "Active TRADING USDT perpetual contracts only; top volume contracts evaluated",
+                "scanConfig": {"minQuoteVolumeUSDT": NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME,
+                               "maxPairsEvaluated": NIWAT_FUTURES_SCAN_MAX_PAIRS, "workers": 12}
+            }
+            NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": payload})
+            return payload
+        except Exception:
+            log.exception("NIWAT USD-M Futures scanner failed closed")
+            return {
+                "status": "source_error", "provider": "Binance USD-M Futures",
+                "market": "USD_M_PERPETUAL", "scanned": 0, "evaluated": 0,
+                "candidateCount": 0, "candleErrors": 0, "candidates": [],
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+                "error": "USD_M_FUTURES_MARKET_DATA_UNAVAILABLE"
+            }
+
 def _niwat_futures_paper_cycle():
     if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
         return
@@ -8367,17 +8536,16 @@ def _niwat_futures_paper_cycle():
             except Exception as exc:
                 log.warning("NIWAT Futures Paper mark unavailable %s (%s)",pos.get("symbol"),type(exc).__name__)
         entries=0
-        scan=altcoin_scanner(0)
+        scan=_niwat_usdm_futures_scanner(0)
         try:
             age=(datetime.now(timezone.utc)-datetime.fromisoformat(str(scan.get("updatedAt")).replace("Z","+00:00"))).total_seconds()
         except Exception:
             age=999999
-        # Fail closed: the legacy discovery scanner is Binance TH Spot, not
-        # USD-M Futures contract data. Never open Futures positions from Spot signals.
-        spot_scan_fresh=(scan.get("status")=="ok" and scan.get("provider")=="Binance TH Spot API" and 0<=age<=90)
-        fresh=False
-        NIWAT_FUTURES_STATE["entryBlockReason"]="USD_M_FUTURES_SIGNAL_FEED_NOT_IMPLEMENTED"
-        NIWAT_FUTURES_STATE["spotScannerFreshForDisplayOnly"]=bool(spot_scan_fresh)
+        fresh=bool(scan.get("status")=="ok" and scan.get("provider")=="Binance USD-M Futures"
+                    and scan.get("market")=="USD_M_PERPETUAL" and 0<=age<=90
+                    and int(scan.get("evaluated") or 0)>0)
+        NIWAT_FUTURES_STATE["entryBlockReason"]=None if fresh else "USD_M_FUTURES_SIGNAL_FEED_STALE_OR_UNAVAILABLE"
+        NIWAT_FUTURES_STATE["spotScannerFreshForDisplayOnly"]=False
         if portfolio.get("enabled") and fresh:
             rows=scan.get("candidates") or []
             ranked=[]
@@ -8437,8 +8605,15 @@ def _niwat_futures_paper_cycle():
                     available=float(portfolio.get("available_margin") or 0)
                     # Preserve at least 20% of currently available margin after this entry.
                     max_qty=max(0.0,(available*0.80)/(price*1.0005))
-                    qty=round(min(qty,max_qty),8)
-                    if qty<=0 or qty*price<5 or (price-stop)*qty>risk_budget:
+                    qty=min(qty,max_qty)
+                    qty_step=float(row.get("quantityStep") or 0)
+                    min_qty=float(row.get("minQuantity") or 0)
+                    min_notional=float(row.get("minNotional") or 5)
+                    if qty_step<=0:
+                        continue
+                    qty=math.floor(qty/qty_step)*qty_step
+                    qty=round(qty, max(0, min(12, int(round(-math.log10(qty_step))) if qty_step < 1 else 0)))
+                    if qty<min_qty or qty*price<min_notional or (price-stop)*qty>risk_budget:
                         continue
                     side=str(decision.get("side") or "long").lower()
                     if side!="long":
