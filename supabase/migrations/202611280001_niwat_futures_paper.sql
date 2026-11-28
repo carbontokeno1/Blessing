@@ -32,11 +32,26 @@ create table if not exists public.blessing_futures_paper_orders (
  fee numeric(24,8) not null default 0, funding_fee numeric(24,8) not null default 0, realized_pnl numeric(24,8),
  status text not null default 'filled' check(status in ('filled','rejected')), created_at timestamptz not null default now()
 );
+create table if not exists public.blessing_futures_paper_funding_ledger (
+ id uuid primary key default gen_random_uuid(),
+ portfolio_id uuid not null references public.blessing_futures_paper_portfolios(id) on delete cascade,
+ user_id uuid not null references auth.users(id) on delete cascade,
+ position_id uuid not null references public.blessing_futures_paper_positions(id) on delete cascade,
+ symbol text not null,
+ funding_timestamp timestamptz not null,
+ funding_rate numeric(20,12) not null,
+ mark_price numeric(24,10) not null check(mark_price>0),
+ funding_fee numeric(24,8) not null,
+ created_at timestamptz not null default now(),
+ unique(position_id,funding_timestamp)
+);
+create index if not exists blessing_futures_funding_user_time on public.blessing_futures_paper_funding_ledger(user_id,funding_timestamp desc);
+
 alter table public.blessing_futures_paper_portfolios enable row level security;
 alter table public.blessing_futures_paper_positions enable row level security;
 alter table public.blessing_futures_paper_orders enable row level security;
-revoke all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders from anon,authenticated;
-grant all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders to service_role;
+revoke all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders,public.blessing_futures_paper_funding_ledger from anon,authenticated;
+grant all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders,public.blessing_futures_paper_funding_ledger to service_role;
 insert into public.blessing_futures_paper_portfolios(user_id,initial_capital,wallet_balance,available_margin,leverage,enabled)
 select user_id,1500,1500,1500,1,false from public.blessing_dual_portfolios
 where user_id='309747da-da38-49b2-a0fa-474ca2b7b6b6' and market='crypto' and mode='paper'
@@ -59,7 +74,10 @@ begin
   if (select count(*) from public.blessing_futures_paper_positions where portfolio_id=v.id and status='open')>=v.max_open_positions then raise exception 'MAX_OPEN_POSITIONS'; end if;
   margin_amt:=n; risk_amt:=abs(p_price-p_stop_loss)*p_quantity;
   if risk_amt>v.initial_capital*v.risk_per_trade_pct/100 then raise exception 'RISK_PER_TRADE_LIMIT'; end if;
-  select coalesce(sum(realized_pnl),0) into daily from public.blessing_futures_paper_orders where portfolio_id=v.id and realized_pnl is not null and created_at>=date_trunc('day',now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok';
+  select coalesce((select sum(o.realized_pnl) from public.blessing_futures_paper_orders o where o.portfolio_id=v.id and o.realized_pnl is not null and o.created_at>=date_trunc('day',now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok'),0)
+    + coalesce((select sum(p.unrealized_pnl) from public.blessing_futures_paper_positions p where p.portfolio_id=v.id and p.status='open'),0)
+    - coalesce((select sum(f.funding_fee) from public.blessing_futures_paper_funding_ledger f where f.portfolio_id=v.id and f.funding_timestamp>=date_trunc('day',now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok'),0)
+    into daily;
   if daily<=-(v.initial_capital*v.max_daily_loss_pct/100) then raise exception 'DAILY_LOSS_LIMIT'; end if;
   if margin_amt+fee>v.available_margin*.8 then raise exception 'INSUFFICIENT_MARGIN_OR_RESERVE'; end if;
   insert into public.blessing_futures_paper_positions(portfolio_id,user_id,symbol,side,quantity,entry_price,mark_price,margin,leverage,stop_loss_price,take_profit_price,liquidation_price,entry_fee)
@@ -95,3 +113,40 @@ revoke all on function public.blessing_futures_paper_order(uuid,text,text,numeri
 revoke all on function public.blessing_futures_paper_mark(uuid,uuid,numeric) from public,anon,authenticated;
 grant execute on function public.blessing_futures_paper_order(uuid,text,text,numeric,numeric,numeric,numeric) to service_role;
 grant execute on function public.blessing_futures_paper_mark(uuid,uuid,numeric) to service_role;
+create or replace function public.blessing_futures_paper_settle_funding(
+ p_user_id uuid,p_position_id uuid,p_funding_timestamp timestamptz,p_funding_rate numeric,p_mark_price numeric
+) returns jsonb language plpgsql security invoker set search_path='' as $
+declare vp public.blessing_futures_paper_positions%rowtype;
+ v public.blessing_futures_paper_portfolios%rowtype;
+ fee numeric; ledger_id uuid;
+begin
+ if p_user_id is null or p_funding_timestamp is null or p_funding_timestamp>now()+interval '5 minutes'
+   or p_funding_rate is null or abs(p_funding_rate)>0.05 or p_mark_price is null or p_mark_price<=0 then
+   raise exception 'INVALID_FUNDING_SETTLEMENT';
+ end if;
+ select * into vp from public.blessing_futures_paper_positions
+  where id=p_position_id and user_id=p_user_id for update;
+ if not found then raise exception 'FUNDING_POSITION_NOT_FOUND'; end if;
+ select * into v from public.blessing_futures_paper_portfolios
+  where id=vp.portfolio_id and user_id=p_user_id and mode='paper' for update;
+ if not found then raise exception 'FUTURES_PAPER_NOT_INITIALIZED'; end if;
+ fee:=vp.quantity*p_mark_price*p_funding_rate*case when vp.side='long' then 1 else -1 end;
+ insert into public.blessing_futures_paper_funding_ledger(
+  portfolio_id,user_id,position_id,symbol,funding_timestamp,funding_rate,mark_price,funding_fee
+ ) values(v.id,p_user_id,vp.id,vp.symbol,p_funding_timestamp,p_funding_rate,p_mark_price,fee)
+ on conflict(position_id,funding_timestamp) do nothing returning id into ledger_id;
+ if ledger_id is null then
+  return jsonb_build_object('ok',true,'duplicate',true,'fundingFee',0);
+ end if;
+ -- Funding is a cash flow: positive fee is paid; negative fee is received.
+ -- If free margin cannot cover a debit, fail closed instead of hiding a negative balance.
+ update public.blessing_futures_paper_portfolios
+  set wallet_balance=wallet_balance-fee,
+      available_margin=available_margin-fee,
+      funding_paid=funding_paid+fee,updated_at=now()
+  where id=v.id;
+ return jsonb_build_object('ok',true,'duplicate',false,'fundingFee',fee,'fundingTimestamp',p_funding_timestamp);
+end $;
+revoke all on function public.blessing_futures_paper_settle_funding(uuid,uuid,timestamptz,numeric,numeric) from public,anon,authenticated;
+grant execute on function public.blessing_futures_paper_settle_funding(uuid,uuid,timestamptz,numeric,numeric) to service_role;
+
