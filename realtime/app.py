@@ -6397,6 +6397,10 @@ def _dual_paper_worker_cycle():
                     # No artificial max-open-position cutoff.
         # The automatic per-portfolio crypto and stock loops above are the sole
         # entry paths. Do not re-run the removed experiment-ranked legacy path.
+        try:
+            _niwat_futures_paper_cycle()
+        except Exception as futures_exc:
+            log.exception("NIWAT Futures Paper cycle invocation failed")
         DUAL_PAPER_WORKER_STATE.update({
             "status":"running","lastCycleAt":datetime.now(timezone.utc).isoformat(),"lastError":None,
             "cycles":DUAL_PAPER_WORKER_STATE.get("cycles",0)+1,
@@ -8312,3 +8316,165 @@ def th_stock_market_health():
             "configured": bool(SET_MARKET_DATA_API_KEY),
             "readOnly": True,
         }
+
+
+# NIWAT isolated Binance USD-M Futures Paper engine. This never calls broker order APIs.
+NIWAT_FUTURES_USER_ID = "309747da-da38-49b2-a0fa-474ca2b7b6b6"
+NIWAT_FUTURES_LAST_ENTRIES = {}
+NIWAT_FUTURES_STATE = {"status":"paper_only","lastCycleAt":None,"entriesOpened":0,"positionsChecked":0,"lastError":None}
+NIWAT_FUTURES_LOCK = threading.Lock()
+
+def _niwat_futures_mark_price(symbol: str) -> float:
+    if not symbol.endswith("USDT") or not symbol[:-4].isalnum():
+        raise ValueError("INVALID_FUTURES_SYMBOL")
+    response = requests.get("https://fapi.binance.com/fapi/v1/ticker/price",
+                            params={"symbol":symbol}, timeout=(4,8))
+    response.raise_for_status()
+    payload = response.json()
+    price = float(payload.get("price") or 0)
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("INVALID_FUTURES_MARK_PRICE")
+    return price
+
+def _niwat_futures_paper_cycle():
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return
+    if not NIWAT_FUTURES_LOCK.acquire(blocking=False):
+        return
+    try:
+        portfolios = _sb_rest("blessing_futures_paper_portfolios", {
+            "select":"id,user_id,enabled,initial_capital,wallet_balance,available_margin,realized_pnl,fees_paid,leverage,risk_per_trade_pct,max_daily_loss_pct,max_open_positions",
+            "user_id":"eq."+NIWAT_FUTURES_USER_ID,"mode":"eq.paper","limit":"1"
+        }) or []
+        if not portfolios:
+            NIWAT_FUTURES_STATE.update({"status":"not_initialized","lastCycleAt":datetime.now(timezone.utc).isoformat()})
+            return
+        portfolio=portfolios[0]
+        pid=str(portfolio["id"])
+        open_rows=_sb_rest("blessing_futures_paper_positions", {
+            "select":"id,symbol,side,quantity","portfolio_id":"eq."+pid,
+            "status":"eq.open","limit":"20"
+        }) or []
+        checked=0
+        for pos in open_rows:
+            try:
+                price=_niwat_futures_mark_price(pos["symbol"])
+                _sb_rpc("blessing_futures_paper_mark", {
+                    "p_user_id":NIWAT_FUTURES_USER_ID,"p_position_id":str(pos["id"]),"p_price":price
+                })
+                checked+=1
+            except Exception as exc:
+                log.warning("NIWAT Futures Paper mark unavailable %s (%s)",pos.get("symbol"),type(exc).__name__)
+        entries=0
+        scan=altcoin_scanner(0)
+        try:
+            age=(datetime.now(timezone.utc)-datetime.fromisoformat(str(scan.get("updatedAt")).replace("Z","+00:00"))).total_seconds()
+        except Exception:
+            age=999999
+        fresh=(scan.get("status")=="ok" and scan.get("provider")=="Binance TH Spot API" and 0<=age<=90)
+        if portfolio.get("enabled") and fresh:
+            rows=scan.get("candidates") or []
+            ranked=[]
+            for row in rows:
+                decision=_blessing_fast_momentum_decision({**row,"btcMarketBias":row.get("btcMarketBias","neutral")})
+                if decision:
+                    ranked.append((row,decision))
+            ranked.sort(key=lambda x:float(x[1].get("opportunityScore") or 0),reverse=True)
+            for row,decision in ranked:
+                if len(open_rows)+entries>=int(portfolio.get("max_open_positions") or 3):
+                    break
+                symbol=str(row.get("symbol") or "").upper()
+                if not symbol.endswith("USDT") or any(p.get("symbol")==symbol for p in open_rows):
+                    continue
+                cooldown=symbol
+                if time.time()-NIWAT_FUTURES_LAST_ENTRIES.get(cooldown,0)<600:
+                    continue
+                try:
+                    price=_niwat_futures_mark_price(symbol)
+                    stop=price*0.988
+                    target=price*1.024
+                    risk_budget=float(portfolio["initial_capital"])*0.005
+                    qty=risk_budget/(price-stop)
+                    available=float(portfolio.get("available_margin") or 0)
+                    max_qty=max(0,available*0.80/price)
+                    qty=min(qty,max_qty)
+                    qty=round(qty,8)
+                    if qty<=0 or qty*price<5:
+                        continue
+                    _sb_rpc("blessing_futures_paper_order", {
+                        "p_user_id":NIWAT_FUTURES_USER_ID,"p_symbol":symbol,"p_side":"long",
+                        "p_quantity":qty,"p_price":price,"p_stop_loss":stop,"p_take_profit":target
+                    })
+                    NIWAT_FUTURES_LAST_ENTRIES[cooldown]=time.time()
+                    entries+=1
+                    open_rows.append({"symbol":symbol})
+                    break
+                except Exception as exc:
+                    log.info("NIWAT Futures FAST entry skipped %s (%s)",symbol,type(exc).__name__)
+        NIWAT_FUTURES_STATE.update({
+            "status":"running" if portfolio.get("enabled") else "paused",
+            "lastCycleAt":datetime.now(timezone.utc).isoformat(),
+            "positionsChecked":checked,"entriesOpened":entries,"lastError":None,
+            "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
+            "strategy":"FAST_MOMENTUM_USDM_PAPER","leverage":1,
+            "liveOrdersEnabled":False,"portfolioId":pid
+        })
+    except Exception as exc:
+        NIWAT_FUTURES_STATE.update({"status":"error","lastError":type(exc).__name__,
+                                   "lastCycleAt":datetime.now(timezone.utc).isoformat()})
+        log.exception("NIWAT Futures Paper cycle failed")
+    finally:
+        NIWAT_FUTURES_LOCK.release()
+
+@app.get("/niwat/futures-paper/status")
+def niwat_futures_paper_status(request: Request):
+    user=_paper_auth_user(request)
+    if str(user.get("id"))!=NIWAT_FUTURES_USER_ID:
+        raise HTTPException(status_code=403,detail="NIWAT Futures Paper is isolated to its owner")
+    portfolios=_sb_rest("blessing_futures_paper_portfolios",{
+        "select":"id,enabled,initial_capital,wallet_balance,available_margin,realized_pnl,fees_paid,leverage,updated_at",
+        "user_id":"eq."+NIWAT_FUTURES_USER_ID,"limit":"1"
+    }) or []
+    if not portfolios:
+        raise HTTPException(status_code=404,detail="Futures Paper portfolio not initialized")
+    p=portfolios[0]
+    positions=_sb_rest("blessing_futures_paper_positions",{
+        "select":"id,symbol,side,quantity,entry_price,mark_price,margin,stop_loss_price,take_profit_price,liquidation_price,unrealized_pnl,status,opened_at",
+        "portfolio_id":"eq."+str(p["id"]),"status":"eq.open","order":"opened_at.desc","limit":"100"
+    }) or []
+    orders=_sb_rest("blessing_futures_paper_orders",{
+        "select":"id,symbol,side,quantity,price,fee,realized_pnl,status,created_at",
+        "portfolio_id":"eq."+str(p["id"]),"order":"created_at.desc","limit":"50"
+    }) or []
+    return {"ok":True,"mode":"paper","market":"crypto_usdm_futures","portfolio":p,
+            "positions":positions,"orders":orders,"engine":NIWAT_FUTURES_STATE,
+            "liveOrdersEnabled":False}
+
+@app.post("/niwat/futures-paper/start")
+def niwat_futures_paper_start(request: Request):
+    user=_paper_auth_user(request)
+    if str(user.get("id"))!=NIWAT_FUTURES_USER_ID:
+        raise HTTPException(status_code=403,detail="NIWAT Futures Paper is isolated to its owner")
+    rows=_sb_rest("blessing_futures_paper_portfolios",{
+        "select":"id","user_id":"eq."+NIWAT_FUTURES_USER_ID,"limit":"1"
+    }) or []
+    if not rows:
+        raise HTTPException(status_code=404,detail="Futures Paper portfolio not initialized")
+    _sb_rest("blessing_futures_paper_portfolios",{"id":"eq."+str(rows[0]["id"])},
+             "PATCH",{"enabled":True,"updated_at":datetime.now(timezone.utc).isoformat()})
+    return {"ok":True,"enabled":True,"mode":"paper","leverage":1,"liveOrdersEnabled":False}
+
+@app.post("/niwat/futures-paper/stop")
+def niwat_futures_paper_stop(request: Request):
+    user=_paper_auth_user(request)
+    if str(user.get("id"))!=NIWAT_FUTURES_USER_ID:
+        raise HTTPException(status_code=403,detail="NIWAT Futures Paper is isolated to its owner")
+    rows=_sb_rest("blessing_futures_paper_portfolios",{
+        "select":"id","user_id":"eq."+NIWAT_FUTURES_USER_ID,"limit":"1"
+    }) or []
+    if not rows:
+        raise HTTPException(status_code=404,detail="Futures Paper portfolio not initialized")
+    _sb_rest("blessing_futures_paper_portfolios",{"id":"eq."+str(rows[0]["id"])},
+             "PATCH",{"enabled":False,"updated_at":datetime.now(timezone.utc).isoformat()})
+    return {"ok":True,"enabled":False,"message":"หยุดเปิดสถานะใหม่แล้ว; ระบบยังดูแล Stop Loss/Take Profit ของสถานะเดิม","liveOrdersEnabled":False}
+
