@@ -8715,14 +8715,51 @@ def niwat_futures_paper_status(request: Request):
         "select":"id,symbol,side,quantity,price,fee,realized_pnl,status,created_at",
         "portfolio_id":"eq."+str(p["id"]),"order":"created_at.desc","limit":"50"
     }) or []
+    closed_rows=_sb_rest("blessing_futures_paper_positions",{
+        "select":"id,symbol,side,realized_pnl,closed_at,close_reason",
+        "portfolio_id":"eq."+str(p["id"]),"status":"eq.closed","realized_pnl":"not.is.null",
+        "order":"closed_at.asc","limit":"5000"
+    }) or []
     realized=float(p.get("realized_pnl") or 0)
     fees=float(p.get("fees_paid") or 0)
     funding=float(p.get("funding_paid") or 0)
     unrealized=sum(float(x.get("unrealized_pnl") or 0) for x in positions)
     equity=float(p.get("wallet_balance") or 0)+unrealized
-    wins=sum(1 for x in orders if x.get("status")=="closed" and float(x.get("realized_pnl") or 0)>0)
-    closed=sum(1 for x in orders if x.get("status")=="closed" and x.get("realized_pnl") is not None)
-    report={"equity":equity,"realizedPnl":realized,"unrealizedPnl":unrealized,"feesPaid":fees,"fundingPaid":funding,"fundingModel":"NOT_YET_SETTLED","winRate":(wins/closed*100 if closed else None),"closedTrades":closed,"winningTrades":wins,"openPositions":len(positions)}
+    wins=sum(1 for x in closed_rows if float(x.get("realized_pnl") or 0)>0)
+    closed=len(closed_rows)
+    bangkok_now=datetime.now(ZoneInfo("Asia/Bangkok"))
+    day_start=bangkok_now.replace(hour=0,minute=0,second=0,microsecond=0)
+    month_start=day_start.replace(day=1)
+    daily_realized=0.0
+    monthly_realized=0.0
+    curve=float(p.get("initial_capital") or 0)
+    peak=curve
+    max_drawdown=0.0
+    for trade in closed_rows:
+        pnl=float(trade.get("realized_pnl") or 0)
+        try:
+            closed_at=datetime.fromisoformat(str(trade.get("closed_at")).replace("Z","+00:00"))
+            local_closed=closed_at.astimezone(ZoneInfo("Asia/Bangkok"))
+            if local_closed>=day_start:
+                daily_realized+=pnl
+            if local_closed>=month_start:
+                monthly_realized+=pnl
+        except Exception:
+            pass
+        curve+=pnl
+        peak=max(peak,curve)
+        if peak>0:
+            max_drawdown=max(max_drawdown,(peak-curve)/peak*100)
+    report={
+        "equity":equity,"netPnl":realized+unrealized-funding,
+        "realizedPnl":realized,"unrealizedPnl":unrealized,
+        "dailyRealizedNetPnl":daily_realized,"monthlyRealizedNetPnl":monthly_realized,
+        "feesPaid":fees,"fundingPaid":funding,"fundingModel":"NOT_YET_SETTLED",
+        "winRate":(wins/closed*100 if closed else None),"closedTrades":closed,
+        "winningTrades":wins,"openPositions":len(positions),
+        "maxClosedTradeDrawdownPct":max_drawdown,
+        "slippage":"NOT_MEASURED","drawdownBasis":"closed trades only; excludes funding and open-position excursions"
+    }
     return {"ok":True,"mode":"paper","market":"crypto_usdm_futures","portfolio":p,"positions":positions,"orders":orders,"report":report,"strategyHistory":NIWAT_FUTURES_STATE.get("strategyHistory",[]),"lastEvaluations":NIWAT_FUTURES_STATE.get("lastEvaluations",[]),"engine":NIWAT_FUTURES_STATE,"liveOrdersEnabled":False}
 
 @app.post("/niwat/futures-paper/start")
