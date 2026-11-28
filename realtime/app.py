@@ -8553,6 +8553,21 @@ def _niwat_futures_paper_cycle():
             strategy_counts={"TREND_PULLBACK":0,"BREAKOUT_RETEST":0,"RANGE_SUPPORT_REVERSAL":0,"FAST_MOMENTUM":0}
             for row in rows:
                 symbol=str(row.get("symbol") or "").upper()
+                # Reject stale or incomplete Futures candles before any strategy can qualify.
+                try:
+                    candle_age=float(row.get("candleAgeSeconds"))
+                except (TypeError, ValueError):
+                    candle_age=999999
+                if (row.get("source")!="Binance USD-M Futures"
+                        or row.get("rejectReason") is not None
+                        or not math.isfinite(candle_age) or candle_age<0 or candle_age>90
+                        or int(row.get("candleCount") or 0)<61):
+                    evaluations.append({
+                        "symbol":symbol,"decision":"SKIP","strategy":None,"side":None,
+                        "reason":"STALE_OR_INCOMPLETE_USDM_FUTURES_DATA",
+                        "opportunityScore":0,"evaluatedAt":datetime.now(timezone.utc).isoformat()
+                    })
+                    continue
                 decisions=[]
                 adaptive=_moderate_crypto_entry_metrics(row)
                 if adaptive and adaptive.get("decision")=="PAPER_CANDIDATE":
