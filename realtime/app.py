@@ -8321,7 +8321,7 @@ def th_stock_market_health():
 # NIWAT isolated Binance USD-M Futures Paper engine. This never calls broker order APIs.
 NIWAT_FUTURES_USER_ID = "309747da-da38-49b2-a0fa-474ca2b7b6b6"
 NIWAT_FUTURES_LAST_ENTRIES = {}
-NIWAT_FUTURES_STATE = {"status":"paper_only","lastCycleAt":None,"entriesOpened":0,"positionsChecked":0,"lastError":None}
+NIWAT_FUTURES_STATE = {"status":"paper_only","lastCycleAt":None,"entriesOpened":0,"positionsChecked":0,"lastError":None,"strategyHistory":[],"lastEvaluations":[]}
 NIWAT_FUTURES_LOCK = threading.Lock()
 
 def _niwat_futures_mark_price(symbol: str) -> float:
@@ -8375,11 +8375,15 @@ def _niwat_futures_paper_cycle():
         if portfolio.get("enabled") and fresh:
             rows=scan.get("candidates") or []
             ranked=[]
+            evaluations=[]
             for row in rows:
+                symbol=str(row.get("symbol") or "").upper()
                 decision=_blessing_fast_momentum_decision({**row,"btcMarketBias":row.get("btcMarketBias","neutral")})
-                if decision:
-                    ranked.append((row,decision))
+                evaluations.append({"symbol":symbol,"decision":(decision or {}).get("decision","NO_SIGNAL"),"direction":(decision or {}).get("direction","—"),"opportunityScore":(decision or {}).get("opportunityScore"),"netEdgeProxyPct":(decision or {}).get("netEdgeProxyPct"),"reason":(decision or {}).get("reason") or (decision or {}).get("reasonCode") or ("ผ่านเกณฑ์ FAST" if decision else "ไม่ผ่านเกณฑ์ FAST"),"evaluatedAt":datetime.now(timezone.utc).isoformat()})
+                if decision: ranked.append((row,decision))
             ranked.sort(key=lambda x:float(x[1].get("opportunityScore") or 0),reverse=True)
+            NIWAT_FUTURES_STATE["lastEvaluations"]=evaluations[:30]
+            NIWAT_FUTURES_STATE["strategyHistory"]=(NIWAT_FUTURES_STATE.get("strategyHistory") or [])[-29:]+[{"at":datetime.now(timezone.utc).isoformat(),"scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),"evaluated":len(rows),"qualified":len(ranked),"topCandidates":[{"symbol":str(r.get("symbol") or "").upper(),"score":d.get("opportunityScore"),"direction":d.get("direction") or "LONG","reason":d.get("reason") or d.get("reasonCode") or "ผ่านเกณฑ์ FAST"} for r,d in ranked[:5]]}]
             for row,decision in ranked:
                 if len(open_rows)+entries>=int(portfolio.get("max_open_positions") or 3):
                     break
@@ -8446,9 +8450,14 @@ def niwat_futures_paper_status(request: Request):
         "select":"id,symbol,side,quantity,price,fee,realized_pnl,status,created_at",
         "portfolio_id":"eq."+str(p["id"]),"order":"created_at.desc","limit":"50"
     }) or []
-    return {"ok":True,"mode":"paper","market":"crypto_usdm_futures","portfolio":p,
-            "positions":positions,"orders":orders,"engine":NIWAT_FUTURES_STATE,
-            "liveOrdersEnabled":False}
+    realized=float(p.get("realized_pnl") or 0)
+    fees=float(p.get("fees_paid") or 0)
+    unrealized=sum(float(x.get("unrealized_pnl") or 0) for x in positions)
+    equity=float(p.get("wallet_balance") or 0)+unrealized
+    wins=sum(1 for x in orders if x.get("status")=="closed" and float(x.get("realized_pnl") or 0)>0)
+    closed=sum(1 for x in orders if x.get("status")=="closed" and x.get("realized_pnl") is not None)
+    report={"equity":equity,"realizedPnl":realized,"unrealizedPnl":unrealized,"feesPaid":fees,"winRate":(wins/closed*100 if closed else None),"closedTrades":closed,"winningTrades":wins,"openPositions":len(positions)}
+    return {"ok":True,"mode":"paper","market":"crypto_usdm_futures","portfolio":p,"positions":positions,"orders":orders,"report":report,"strategyHistory":NIWAT_FUTURES_STATE.get("strategyHistory",[]),"lastEvaluations":NIWAT_FUTURES_STATE.get("lastEvaluations",[]),"engine":NIWAT_FUTURES_STATE,"liveOrdersEnabled":False}
 
 @app.post("/niwat/futures-paper/start")
 def niwat_futures_paper_start(request: Request):
