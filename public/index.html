@@ -1996,7 +1996,7 @@ async function start(session){
  if(!p||p.status!=='active'||!['admin','super_admin'].includes(p.role))throw Error('บัญชีนี้ไม่มีสิทธิ์ผู้ดูแลระบบ');
  current=session.user;ownerMode=p.role==='super_admin';window.BLESSING_OWNER_CENTER_ENABLED=ownerMode;window.BLESSING_REFRESH_NAV?.();$('login').classList.add('hidden');$('app').classList.remove('hidden');$('logout').classList.remove('hidden');
  $('tradingControls').style.display=ownerMode?'block':'none';$('centerDashboard').style.display=ownerMode?'block':'none';
- if(ownerMode){await loadTradingControls();if(!dashboardTimer)dashboardTimer=setInterval(()=>{if(ownerMode&&document.visibilityState==='visible')loadTradingControls()},60000)}else{await loadMembers()}
+ if(ownerMode){await loadTradingControls();if(!dashboardTimer)dashboardTimer=setInterval(()=>{if(ownerMode&&document.visibilityState==='visible')loadTradingControls()},10000)}else{await loadMembers()}
 }
 async function loadMembers(){
  const {data,error}=await sb.from('profiles').select('user_id,email,display_name,role,status').eq('role','member').order('created_at',{ascending:false}).limit(5);
@@ -2019,10 +2019,10 @@ function renderFastCryptoPaper(report){
  const title=document.createElement('h3');title.textContent='FAST · CRYPTO PAPER PERFORMANCE';host.append(title);
  const status=document.createElement('div');status.className='muted';
  const worker=String(meta.workerStatus||'unknown').toUpperCase();
- status.textContent='Strategy '+(meta.name||'BLESSING_FAST_MOMENTUM')+' · Worker '+worker+' · Scanner '+(scan.fresh?'FRESH':'WAITING / STALE')+' · Binance TH · Paper only · Last cycle '+stamp(meta.lastCycleAt);
+ status.textContent='Strategy '+(meta.name||'BLESSING_FAST_MOMENTUM')+' · Worker '+worker+' · Scanner '+(scan.fresh?'FRESH':'WAITING / STALE')+' · Binance TH · Paper only · Last cycle '+stamp(meta.lastCycleAt)+' · Scan '+stamp(scan.updatedAt);
  host.append(status);
  const diag=document.createElement('div');diag.className='muted';
- diag.textContent='สัญญาณ FAST: m1 และ m5 เป็นบวก · RVOL ≥ 2 · ทะลุกรอบราคา · Spread ≤ 0.50% · ATR stop 0.8–2.0% · แท่งราคาไม่เกิน 90 วินาที · ผู้สมัคร '+Number(scan.fastCandidateCount||0)+' / '+Number(scan.evaluated||0)+' คู่ · เปิดรายการรอบล่าสุด '+Number(meta.entriesOpenedLastCycle||0);
+ diag.textContent='ค้นพบ/เข้าเกณฑ์สภาพคล่อง '+Number(scan.discovered||0)+' คู่ · ตรวจแท่งราคา '+Number(scan.evaluated||0)+' / สูงสุด '+Number(scan.maxPairsEvaluated||800)+' คู่ · Candle errors '+Number(scan.candleErrors||0)+' · FAST ผ่าน '+Number(scan.fastCandidateCount||0)+' คู่ · เปิดรายการรอบล่าสุด '+Number(meta.entriesOpenedLastCycle||0)+' · เงื่อนไข: m1/m5 บวก, RVOL ≥ 2, Breakout, Spread ≤ 0.50%, ATR stop 0.8–2.0%, ข้อมูลไม่เกิน 90 วินาที';
  host.append(diag);
  if(meta.lastError){const err=document.createElement('div');err.className='status';err.textContent='Worker error: '+meta.lastError;host.append(err)}
  if(!accounts.length){const empty=document.createElement('div');empty.className='status';empty.textContent='ยังไม่พบ Crypto Dual Paper portfolio ในรายงาน';host.append(empty);return}

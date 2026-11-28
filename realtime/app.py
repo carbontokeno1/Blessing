@@ -1649,9 +1649,9 @@ ALTCOIN_LEVERAGED_SUFFIXES = ("UP","DOWN","BULL","BEAR","3L","3S","5L","5S")
 # FAST Paper retains the original >=50k USDT 24h quote-volume entry floor.
 ALTCOIN_SCAN_MIN_QUOTE_VOLUME = max(1000.0, float(os.getenv("BLESSING_CRYPTO_SCAN_MIN_QUOTE_VOLUME", "10000")))
 ALTCOIN_ENTRY_MIN_QUOTE_VOLUME = max(50000.0, float(os.getenv("BLESSING_CRYPTO_ENTRY_MIN_QUOTE_VOLUME", "50000")))
-ALTCOIN_SCAN_MAX_PAIRS = max(100, min(1000, int(os.getenv("BLESSING_CRYPTO_SCAN_MAX_PAIRS", "600"))))
+ALTCOIN_SCAN_MAX_PAIRS = max(100, min(1000, int(os.getenv("BLESSING_CRYPTO_SCAN_MAX_PAIRS", "800"))))
 ALTCOIN_SCAN_WORKERS = max(4, min(64, int(os.getenv("BLESSING_CRYPTO_SCAN_WORKERS", "32"))))
-ALTCOIN_DISCOVERY_LIMIT = max(400, min(2000, int(os.getenv("BLESSING_CRYPTO_DISCOVERY_LIMIT", "1000"))))
+ALTCOIN_DISCOVERY_LIMIT = max(400, min(2000, int(os.getenv("BLESSING_CRYPTO_DISCOVERY_LIMIT", "2000"))))
 
 
 def _bitmart_public_tickers():
@@ -6272,6 +6272,9 @@ def _dual_paper_worker_cycle():
             "strategy": "BLESSING_FAST_MOMENTUM", "status": crypto_scan.get("status"), "provider": crypto_scan.get("provider"),
             "updatedAt": crypto_scan.get("updatedAt"), "ageSeconds": round(crypto_age, 1),
             "evaluated": int(crypto_scan.get("evaluated") or 0),
+            "discovered": int(crypto_scan.get("scanned") or crypto_scan.get("eligibleTotal") or 0),
+            "candleErrors": int(crypto_scan.get("candleErrors") or 0),
+            "maxPairsEvaluated": int((crypto_scan.get("scanConfig") or {}).get("maxPairsEvaluated") or ALTCOIN_SCAN_MAX_PAIRS),
             "paperStrategyCandidateCount": int(crypto_scan.get("paperStrategyCandidateCount") or 0),
             "fastEntryCount": int(crypto_scan.get("fastEntryCount") or 0),
             "opportunityEntryCount": int(crypto_scan.get("opportunityEntryCount") or 0),
