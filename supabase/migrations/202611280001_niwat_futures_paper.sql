@@ -97,8 +97,12 @@ begin
 end $$;
 create or replace function public.blessing_futures_paper_mark(p_user_id uuid,p_position_id uuid,p_price numeric)
 returns jsonb language plpgsql security invoker set search_path='' as $$
-declare vp public.blessing_futures_paper_positions%rowtype; reason text;
+declare vp public.blessing_futures_paper_positions%rowtype; v public.blessing_futures_paper_portfolios%rowtype; reason text;
 begin
+ select * into vp from public.blessing_futures_paper_positions where id=p_position_id and user_id=p_user_id and status='open';
+ if not found then return jsonb_build_object('ok',true,'missing',true); end if;
+ select * into v from public.blessing_futures_paper_portfolios where id=vp.portfolio_id and user_id=p_user_id for update;
+ if not found then raise exception 'FUTURES_PAPER_NOT_INITIALIZED'; end if;
  select * into vp from public.blessing_futures_paper_positions where id=p_position_id and user_id=p_user_id and status='open' for update;
  if not found then return jsonb_build_object('ok',true,'missing',true); end if;
  if p_price is null or p_price<=0 then raise exception 'INVALID_MARK_PRICE'; end if;
