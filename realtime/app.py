@@ -8592,6 +8592,46 @@ def _niwat_futures_settle_position_funding(position: dict) -> int:
     return settled
 
 
+def _niwat_usdm_fast_momentum_decision(row: dict):
+    """Futures-native FAST momentum gate; never consumes Spot scanner data."""
+    try:
+        price=Decimal(str(row.get("price") or row.get("lastPrice") or "0"))
+        m1=Decimal(str(row.get("m1") if row.get("m1") is not None else "-999"))
+        m5=Decimal(str(row.get("m5") if row.get("m5") is not None else "-999"))
+        rvol=Decimal(str(row.get("rvol") if row.get("rvol") is not None else "0"))
+        spread=Decimal(str(row.get("spreadPct") if row.get("spreadPct") is not None else "999"))
+        stop=Decimal(str(row.get("atrStopPct") if row.get("atrStopPct") is not None else "0"))
+        candle_age=Decimal(str(row.get("candleAgeSeconds") if row.get("candleAgeSeconds") is not None else "999999"))
+        score=int(row.get("score") or 0)
+        quote_volume=Decimal(str(row.get("quoteVolume24h") or "0"))
+    except Exception:
+        return None
+    symbol=str(row.get("symbol") or "").upper()
+    if (price<=0 or not symbol.endswith("USDT")
+            or str(row.get("exchangeSymbol") or "").upper()!=symbol
+            or str(row.get("source") or "")!="Binance USD-M Futures"):
+        return None
+    if quote_volume<Decimal(str(NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME)):
+        return None
+    if row.get("fastEntry") is not True or row.get("breakout") is not True:
+        return None
+    if not (m1>0 and m5>0 and rvol>=Decimal("2")):
+        return None
+    if not (Decimal("0")<spread<=Decimal("0.50")):
+        return None
+    if not (Decimal("0.8")<=stop<=Decimal("2.0")) or candle_age>Decimal("90"):
+        return None
+    if str(row.get("btcMarketBias") or "neutral").lower()=="bearish":
+        return None
+    return {"decision":"PAPER_CANDIDATE","side":"long",
+            "opportunityScore":max(60,min(100,score)),
+            "liveEntryScore":0,"liveEntryModel":"PAPER_ONLY_USDM_FAST_MOMENTUM",
+            "strategy":"FAST_MOMENTUM","strategySetup":"VOLUME_BREAKOUT",
+            "marketRegime":"FAST_MOMENTUM","netEdgeProxyPct":None,
+            "estimatedRoundTripCostPct":None,"fastMomentumPct":float(m5),
+            "relativeVolume":float(rvol),"breakoutConfirmed":True}
+
+
 def _niwat_futures_paper_cycle():
     if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
         return
@@ -8669,9 +8709,9 @@ def _niwat_futures_paper_cycle():
                 adaptive=_moderate_crypto_entry_metrics(row)
                 if adaptive and adaptive.get("decision")=="PAPER_CANDIDATE":
                     decisions.append(adaptive)
-                fast=_blessing_fast_momentum_decision(row)
+                fast=_niwat_usdm_fast_momentum_decision(row)
                 if fast and fast.get("decision")=="PAPER_CANDIDATE":
-                    decisions.append({**fast,"strategy":"FAST_MOMENTUM","marketRegime":"FAST_MOMENTUM"})
+                    decisions.append(fast)
                 # Choose one best-qualified setup per symbol; never stack strategies on one coin.
                 decision=max(decisions,key=lambda d:float(d.get("opportunityScore") or 0)) if decisions else None
                 if decision:
