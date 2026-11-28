@@ -87,3 +87,41 @@ begin
 end $$;
 revoke all on function public.blessing_futures_paper_settle_funding(uuid,uuid,timestamptz,numeric,numeric) from public,anon,authenticated;
 grant execute on function public.blessing_futures_paper_settle_funding(uuid,uuid,timestamptz,numeric,numeric) to service_role;
+
+
+-- Last-line entry guard includes today's realized P/L, current open P/L and funding.
+-- This prevents new risk once the 2% daily loss budget has been reached intraday.
+create or replace function public.blessing_futures_paper_daily_loss_guard()
+returns trigger language plpgsql security definer set search_path='' as $$
+declare
+ v_portfolio public.blessing_futures_paper_portfolios%rowtype;
+ v_day_start timestamptz;
+ v_realized numeric;
+ v_unrealized numeric;
+ v_funding numeric;
+ v_daily_net numeric;
+begin
+ select * into v_portfolio from public.blessing_futures_paper_portfolios
+  where id=new.portfolio_id and user_id=new.user_id for update;
+ if not found then raise exception 'FUTURES_PAPER_PORTFOLIO_NOT_FOUND'; end if;
+ v_day_start:=date_trunc('day',now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok';
+ select coalesce(sum(realized_pnl),0) into v_realized
+  from public.blessing_futures_paper_orders
+  where portfolio_id=new.portfolio_id and realized_pnl is not null and created_at>=v_day_start;
+ select coalesce(sum(unrealized_pnl),0) into v_unrealized
+  from public.blessing_futures_paper_positions
+  where portfolio_id=new.portfolio_id and status='open';
+ select coalesce(sum(funding_fee),0) into v_funding
+  from public.blessing_futures_paper_funding_ledger
+  where portfolio_id=new.portfolio_id and funding_timestamp>=v_day_start;
+ v_daily_net:=v_realized+v_unrealized-v_funding;
+ if v_daily_net<=-(v_portfolio.initial_capital*v_portfolio.max_daily_loss_pct/100) then
+  raise exception 'DAILY_LOSS_LIMIT_INCLUDES_UNREALIZED_AND_FUNDING';
+ end if;
+ return new;
+end $$;
+drop trigger if exists blessing_futures_daily_loss_guard on public.blessing_futures_paper_positions;
+create trigger blessing_futures_daily_loss_guard
+ before insert on public.blessing_futures_paper_positions
+ for each row execute function public.blessing_futures_paper_daily_loss_guard();
+revoke all on function public.blessing_futures_paper_daily_loss_guard() from public,anon,authenticated;
