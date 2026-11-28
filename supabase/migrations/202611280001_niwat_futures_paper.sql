@@ -38,7 +38,7 @@ alter table public.blessing_futures_paper_orders enable row level security;
 revoke all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders from anon,authenticated;
 grant all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders to service_role;
 insert into public.blessing_futures_paper_portfolios(user_id,initial_capital,wallet_balance,available_margin,leverage,enabled)
-select user_id,initial_capital,initial_capital,initial_capital,1,false from public.blessing_dual_portfolios
+select user_id,1500,1500,1500,1,false from public.blessing_dual_portfolios
 where user_id='309747da-da38-49b2-a0fa-474ca2b7b6b6' and market='crypto' and mode='paper'
 on conflict(user_id) do nothing;
 
