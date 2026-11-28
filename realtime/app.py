@@ -8875,7 +8875,7 @@ def niwat_futures_paper_status(request: Request):
         "dailyRealizedNetPnl":daily_realized,"monthlyRealizedNetPnl":monthly_realized,
         "dailyFundingPaid":daily_funding,"monthlyFundingPaid":monthly_funding,
         "dailyNetPnl":daily_realized+unrealized-daily_funding,
-        "monthlyNetPnl":monthly_realized+unrealized-monthly_funding,
+        "monthlyNetPnl":monthly_realized-monthly_funding,
         "feesPaid":fees,"fundingPaid":funding,"fundingModel":"BINANCE_USDM_FUNDING_LEDGER",
         "winRate":(wins/closed*100 if closed else None),"closedTrades":closed,
         "winningTrades":wins,"openPositions":len(positions),
