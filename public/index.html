@@ -2022,7 +2022,7 @@ function renderFastCryptoPaper(report){
  status.textContent='Strategy '+(meta.name||'BLESSING_FAST_MOMENTUM')+' · Worker '+worker+' · Scanner '+(scan.fresh?'FRESH':'WAITING / STALE')+' · Binance TH · Paper only · Last cycle '+stamp(meta.lastCycleAt)+' · Scan '+stamp(scan.updatedAt);
  host.append(status);
  const diag=document.createElement('div');diag.className='muted';
- diag.textContent='สแกน '+Number(scan.discovered||scan.universeDiscovered||0)+' คู่ที่ค้นพบ · ตรวจแท่งราคา '+Number(scan.evaluated||0)+' คู่ (สูงสุด 800) · Candle errors '+Number(scan.candleErrors||0)+' · FAST ผ่าน '+Number(scan.fastCandidateCount||0)+' คู่ · เปิดรายการรอบล่าสุด '+Number(meta.entriesOpenedLastCycle||0)+' · เงื่อนไข: m1/m5 บวก, RVOL ≥ 2, Breakout, Spread ≤ 0.50%, ATR stop 0.8–2.0%, ข้อมูลไม่เกิน 90 วินาที';
+ diag.textContent='ค้นพบ/เข้าเกณฑ์สภาพคล่อง '+Number(scan.discovered||0)+' คู่ · ตรวจแท่งราคา '+Number(scan.evaluated||0)+' / สูงสุด '+Number(scan.maxPairsEvaluated||800)+' คู่ · Candle errors '+Number(scan.candleErrors||0)+' · FAST ผ่าน '+Number(scan.fastCandidateCount||0)+' คู่ · เปิดรายการรอบล่าสุด '+Number(meta.entriesOpenedLastCycle||0)+' · เงื่อนไข: m1/m5 บวก, RVOL ≥ 2, Breakout, Spread ≤ 0.50%, ATR stop 0.8–2.0%, ข้อมูลไม่เกิน 90 วินาที';
  host.append(diag);
  if(meta.lastError){const err=document.createElement('div');err.className='status';err.textContent='Worker error: '+meta.lastError;host.append(err)}
  if(!accounts.length){const empty=document.createElement('div');empty.className='status';empty.textContent='ยังไม่พบ Crypto Dual Paper portfolio ในรายงาน';host.append(empty);return}
