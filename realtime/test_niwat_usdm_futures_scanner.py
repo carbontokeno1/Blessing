@@ -90,5 +90,36 @@ class UsdmFuturesScannerTests(unittest.TestCase):
         self.assertEqual(result["evaluated"], 0)
 
 
+    def test_futures_fast_momentum_accepts_only_futures_feed(self):
+        row = {
+            "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
+            "source":"Binance USD-M Futures","price":60000,
+            "quoteVolume24h":25000000,"fastEntry":True,"breakout":True,
+            "m1":0.12,"m5":0.8,"rvol":2.4,"spreadPct":0.03,
+            "atrStopPct":1.1,"candleAgeSeconds":12,"score":85,
+            "btcMarketBias":"bullish"
+        }
+        result=blessing_app._niwat_usdm_fast_momentum_decision(row)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["strategy"],"FAST_MOMENTUM")
+        self.assertEqual(result["side"],"long")
+        row["source"]="Binance TH Spot API"
+        self.assertIsNone(blessing_app._niwat_usdm_fast_momentum_decision(row))
+
+    def test_futures_fast_momentum_rejects_stale_or_bearish_inputs(self):
+        row = {
+            "symbol":"ETHUSDT","exchangeSymbol":"ETHUSDT",
+            "source":"Binance USD-M Futures","price":3000,
+            "quoteVolume24h":20000000,"fastEntry":True,"breakout":True,
+            "m1":0.2,"m5":0.9,"rvol":2.1,"spreadPct":0.04,
+            "atrStopPct":1.0,"candleAgeSeconds":120,"score":90,
+            "btcMarketBias":"bullish"
+        }
+        self.assertIsNone(blessing_app._niwat_usdm_fast_momentum_decision(row))
+        row["candleAgeSeconds"]=10
+        row["btcMarketBias"]="bearish"
+        self.assertIsNone(blessing_app._niwat_usdm_fast_momentum_decision(row))
+
+
 if __name__ == "__main__":
     unittest.main()
