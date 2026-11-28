@@ -6397,10 +6397,6 @@ def _dual_paper_worker_cycle():
                     # No artificial max-open-position cutoff.
         # The automatic per-portfolio crypto and stock loops above are the sole
         # entry paths. Do not re-run the removed experiment-ranked legacy path.
-        try:
-            _niwat_futures_paper_cycle()
-        except Exception as futures_exc:
-            log.exception("NIWAT Futures Paper cycle invocation failed")
         DUAL_PAPER_WORKER_STATE.update({
             "status":"running","lastCycleAt":datetime.now(timezone.utc).isoformat(),"lastError":None,
             "cycles":DUAL_PAPER_WORKER_STATE.get("cycles",0)+1,
@@ -8505,6 +8501,46 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                 "updatedAt": datetime.now(timezone.utc).isoformat(),
                 "error": "USD_M_FUTURES_MARKET_DATA_UNAVAILABLE"
             }
+
+NIWAT_FUTURES_WORKER_INTERVAL = max(30, int(os.getenv("NIWAT_FUTURES_WORKER_INTERVAL", "30")))
+NIWAT_FUTURES_WORKER_THREAD = None
+
+def _niwat_futures_worker_loop():
+    while True:
+        try:
+            with _distributed_worker_lease("niwat-futures-paper-monitor", 120) as leader:
+                if leader:
+                    _niwat_futures_paper_cycle()
+                else:
+                    NIWAT_FUTURES_STATE.update({
+                        "status":"standby",
+                        "lastError":"WORKER_LEASE_HELD_BY_ANOTHER_INSTANCE"
+                    })
+        except Exception as exc:
+            NIWAT_FUTURES_STATE.update({
+                "status":"error","lastError":type(exc).__name__,
+                "lastCycleAt":datetime.now(timezone.utc).isoformat()
+            })
+            log.exception("NIWAT Futures Paper worker loop failed")
+        time.sleep(NIWAT_FUTURES_WORKER_INTERVAL)
+
+
+@app.on_event("startup")
+async def niwat_futures_paper_worker_startup():
+    global NIWAT_FUTURES_WORKER_THREAD
+    if os.getenv("NIWAT_FUTURES_PAPER_WORKER_ENABLED", "false").strip().lower() not in {"1","true","yes","on"}:
+        NIWAT_FUTURES_STATE.update({"status":"paused","lastError":"FUTURES_PAPER_WORKER_DISABLED"})
+        return
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        NIWAT_FUTURES_STATE.update({"status":"waiting_config","lastError":"SUPABASE_CONFIG_MISSING"})
+        return
+    if NIWAT_FUTURES_WORKER_THREAD and NIWAT_FUTURES_WORKER_THREAD.is_alive():
+        return
+    NIWAT_FUTURES_WORKER_THREAD = threading.Thread(
+        target=_niwat_futures_worker_loop,name="niwat-futures-paper",daemon=True
+    )
+    NIWAT_FUTURES_WORKER_THREAD.start()
+
 
 def _niwat_futures_paper_cycle():
     if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
