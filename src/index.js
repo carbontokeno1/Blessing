@@ -20,7 +20,7 @@ async function cachedPrivateBackendGet(authorization, backendPath, timeoutMs = 2
   if (existing?.expiresAt > now && existing.payload !== undefined) {
     return json(existing.payload, existing.status, { "x-blessing-private-cache": "HIT" });
   }
-  if (existing?.promise) return existing.promise;
+  if (existing?.promise) return existing.promise.then(result => json(result.payload, result.status, { "x-blessing-private-cache": "COALESCED" }));
 
   const pending = (async () => {
     const response = await fetch("https://blessing-webull-realtime-djfm.onrender.com" + backendPath, {
@@ -41,11 +41,12 @@ async function cachedPrivateBackendGet(authorization, backendPath, timeoutMs = 2
     } else {
       PRIVATE_GET_CACHE.delete(cacheKey);
     }
-    return json(payload, response.status, { "x-blessing-private-cache": "MISS" });
+    return { payload, status: response.status };
   })();
   PRIVATE_GET_CACHE.set(cacheKey, { promise: pending });
   try {
-    return await pending;
+    const result = await pending;
+    return json(result.payload, result.status, { "x-blessing-private-cache": "MISS" });
   } catch (error) {
     PRIVATE_GET_CACHE.delete(cacheKey);
     throw error;
