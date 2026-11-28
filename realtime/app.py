@@ -8376,24 +8376,39 @@ def _niwat_futures_paper_cycle():
             rows=scan.get("candidates") or []
             ranked=[]
             evaluations=[]
+            strategy_counts={"TREND_PULLBACK":0,"BREAKOUT_RETEST":0,"RANGE_SUPPORT_REVERSAL":0,"FAST_MOMENTUM":0}
             for row in rows:
                 symbol=str(row.get("symbol") or "").upper()
-                decision=_blessing_fast_momentum_decision(row)
+                decisions=[]
+                adaptive=_moderate_crypto_entry_metrics(row)
+                if adaptive and adaptive.get("decision")=="PAPER_CANDIDATE":
+                    decisions.append(adaptive)
+                fast=_blessing_fast_momentum_decision(row)
+                if fast and fast.get("decision")=="PAPER_CANDIDATE":
+                    decisions.append({**fast,"strategy":"FAST_MOMENTUM","marketRegime":"FAST_MOMENTUM"})
+                # Choose one best-qualified setup per symbol; never stack strategies on one coin.
+                decision=max(decisions,key=lambda d:float(d.get("opportunityScore") or 0)) if decisions else None
+                if decision:
+                    strategy=str(decision.get("strategy") or "UNKNOWN")
+                    strategy_counts[strategy]=strategy_counts.get(strategy,0)+1
+                    ranked.append((row,decision))
                 evaluations.append({
                     "symbol":symbol,
-                    "decision":decision.get("decision","SKIP"),
-                    "reason":decision.get("reason"),
-                    "opportunityScore":decision.get("opportunityScore"),
+                    "decision":"PAPER_CANDIDATE" if decision else "SKIP",
+                    "strategy":decision.get("strategy") if decision else None,
+                    "side":decision.get("side") if decision else None,
+                    "reason":None if decision else "NO_STRATEGY_PASSED",
+                    "opportunityScore":decision.get("opportunityScore") if decision else 0,
                     "evaluatedAt":datetime.now(timezone.utc).isoformat()
                 })
-                if decision.get("decision")=="ENTER_LONG":
-                    ranked.append((row,decision))
             ranked.sort(key=lambda x:float(x[1].get("opportunityScore") or 0),reverse=True)
-            NIWAT_FUTURES_STATE["lastEvaluations"]=evaluations[:50]
+            NIWAT_FUTURES_STATE["lastEvaluations"]=evaluations[:100]
             NIWAT_FUTURES_STATE["strategyHistory"]=(NIWAT_FUTURES_STATE.get("strategyHistory") or [])[-29:]+[{
                 "at":datetime.now(timezone.utc).isoformat(),"scannerFresh":bool(fresh),
                 "scannerAgeSeconds":round(age,1),"evaluated":len(rows),"qualified":len(ranked),
-                "topCandidates":[{"symbol":str(r.get("symbol") or "").upper(),"score":d.get("opportunityScore"),"reason":d.get("reason")}
+                "strategyCounts":strategy_counts,
+                "topCandidates":[{"symbol":str(r.get("symbol") or "").upper(),"score":d.get("opportunityScore"),
+                                  "strategy":d.get("strategy"),"setup":d.get("strategySetup") or d.get("strategy")}
                                  for r,d in ranked[:8]]
             }]
             for row,decision in ranked:
@@ -8402,37 +8417,43 @@ def _niwat_futures_paper_cycle():
                 symbol=str(row.get("symbol") or "").upper()
                 if not symbol.endswith("USDT") or any(p.get("symbol")==symbol for p in open_rows):
                     continue
-                cooldown=symbol
-                if time.time()-NIWAT_FUTURES_LAST_ENTRIES.get(cooldown,0)<600:
+                if time.time()-NIWAT_FUTURES_LAST_ENTRIES.get(symbol,0)<600:
                     continue
                 try:
                     price=_niwat_futures_mark_price(symbol)
-                    stop=price*0.988
-                    target=price*1.024
-                    risk_budget=float(portfolio["initial_capital"])*0.005
-                    qty=risk_budget/(price-stop)
+                    stop_pct=float(row.get("atrStopPct") or 0)
+                    if not math.isfinite(stop_pct) or not 0.8<=stop_pct<=2.0:
+                        continue
+                    stop=price*(1.0-stop_pct/100.0)
+                    target=price*(1.0+2.0*stop_pct/100.0)
+                    risk_budget=float(portfolio["initial_capital"])*float(portfolio.get("risk_per_trade_pct") or 0.5)/100.0
+                    qty=(risk_budget*0.995)/(price-stop)
                     available=float(portfolio.get("available_margin") or 0)
-                    max_qty=max(0,available*0.80/price)
-                    qty=min(qty,max_qty)
-                    qty=round(qty,8)
-                    if qty<=0 or qty*price<5:
+                    # Preserve at least 20% of currently available margin after this entry.
+                    max_qty=max(0.0,(available*0.80)/(price*1.0005))
+                    qty=round(min(qty,max_qty),8)
+                    if qty<=0 or qty*price<5 or (price-stop)*qty>risk_budget:
+                        continue
+                    side=str(decision.get("side") or "long").lower()
+                    if side!="long":
+                        # Short signals are not enabled until their end-to-end Futures path is separately validated.
                         continue
                     _sb_rpc("blessing_futures_paper_order", {
-                        "p_user_id":NIWAT_FUTURES_USER_ID,"p_symbol":symbol,"p_side":"long",
+                        "p_user_id":NIWAT_FUTURES_USER_ID,"p_symbol":symbol,"p_side":side,
                         "p_quantity":qty,"p_price":price,"p_stop_loss":stop,"p_take_profit":target
                     })
-                    NIWAT_FUTURES_LAST_ENTRIES[cooldown]=time.time()
+                    NIWAT_FUTURES_LAST_ENTRIES[symbol]=time.time()
                     entries+=1
                     open_rows.append({"symbol":symbol})
                     break
                 except Exception as exc:
-                    log.info("NIWAT Futures FAST entry skipped %s (%s)",symbol,type(exc).__name__)
+                    log.info("NIWAT Futures balanced Paper entry skipped %s (%s)",symbol,type(exc).__name__)
         NIWAT_FUTURES_STATE.update({
             "status":"running" if portfolio.get("enabled") else "paused",
             "lastCycleAt":datetime.now(timezone.utc).isoformat(),
             "positionsChecked":checked,"entriesOpened":entries,"lastError":None,
             "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
-            "strategy":"FAST_MOMENTUM_USDM_PAPER","leverage":1,
+            "strategy":"BALANCED_MULTI_STRATEGY_USDM_PAPER","leverage":1,
             "liveOrdersEnabled":False,"portfolioId":pid
         })
     except Exception as exc:
@@ -8448,7 +8469,7 @@ def niwat_futures_paper_status(request: Request):
     if str(user.get("id"))!=NIWAT_FUTURES_USER_ID:
         raise HTTPException(status_code=403,detail="NIWAT Futures Paper is isolated to its owner")
     portfolios=_sb_rest("blessing_futures_paper_portfolios",{
-        "select":"id,enabled,initial_capital,wallet_balance,available_margin,realized_pnl,fees_paid,leverage,updated_at",
+        "select":"id,enabled,initial_capital,wallet_balance,available_margin,realized_pnl,fees_paid,funding_paid,leverage,updated_at",
         "user_id":"eq."+NIWAT_FUTURES_USER_ID,"limit":"1"
     }) or []
     if not portfolios:
@@ -8464,11 +8485,12 @@ def niwat_futures_paper_status(request: Request):
     }) or []
     realized=float(p.get("realized_pnl") or 0)
     fees=float(p.get("fees_paid") or 0)
+    funding=float(p.get("funding_paid") or 0)
     unrealized=sum(float(x.get("unrealized_pnl") or 0) for x in positions)
     equity=float(p.get("wallet_balance") or 0)+unrealized
     wins=sum(1 for x in orders if x.get("status")=="closed" and float(x.get("realized_pnl") or 0)>0)
     closed=sum(1 for x in orders if x.get("status")=="closed" and x.get("realized_pnl") is not None)
-    report={"equity":equity,"realizedPnl":realized,"unrealizedPnl":unrealized,"feesPaid":fees,"winRate":(wins/closed*100 if closed else None),"closedTrades":closed,"winningTrades":wins,"openPositions":len(positions)}
+    report={"equity":equity,"realizedPnl":realized,"unrealizedPnl":unrealized,"feesPaid":fees,"fundingPaid":funding,"fundingModel":"NOT_YET_SETTLED","winRate":(wins/closed*100 if closed else None),"closedTrades":closed,"winningTrades":wins,"openPositions":len(positions)}
     return {"ok":True,"mode":"paper","market":"crypto_usdm_futures","portfolio":p,"positions":positions,"orders":orders,"report":report,"strategyHistory":NIWAT_FUTURES_STATE.get("strategyHistory",[]),"lastEvaluations":NIWAT_FUTURES_STATE.get("lastEvaluations",[]),"engine":NIWAT_FUTURES_STATE,"liveOrdersEnabled":False}
 
 @app.post("/niwat/futures-paper/start")
