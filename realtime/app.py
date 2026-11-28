@@ -8608,7 +8608,7 @@ def _niwat_futures_paper_cycle():
         portfolio=portfolios[0]
         pid=str(portfolio["id"])
         open_rows=_sb_rest("blessing_futures_paper_positions", {
-            "select":"id,symbol,side,quantity","portfolio_id":"eq."+pid,
+            "select":"id,symbol,side,quantity,opened_at","portfolio_id":"eq."+pid,
             "status":"eq.open","limit":"20"
         }) or []
         checked=0
