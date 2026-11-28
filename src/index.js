@@ -8,6 +8,50 @@ const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(b
 const SUPABASE_URL = "https://dyzumqcqvnznlkugimxo.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_6RthgpRI_bdqxWjMjLVYkQ_nJzw1YWZ";
 
+const PRIVATE_GET_CACHE = new Map();
+async function cachedPrivateBackendGet(authorization, backendPath, timeoutMs = 25000) {
+  // Cache keys are one-way hashes of the bearer token + route. Member data is
+  // never shared across accounts, and only successful GET responses are cached.
+  const material = new TextEncoder().encode(authorization + "\\n" + backendPath);
+  const digest = await crypto.subtle.digest("SHA-256", material);
+  const cacheKey = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  const now = Date.now();
+  const existing = PRIVATE_GET_CACHE.get(cacheKey);
+  if (existing?.expiresAt > now && existing.payload !== undefined) {
+    return json(existing.payload, existing.status, { "x-blessing-private-cache": "HIT" });
+  }
+  if (existing?.promise) return existing.promise;
+
+  const pending = (async () => {
+    const response = await fetch("https://blessing-webull-realtime-djfm.onrender.com" + backendPath, {
+      method: "GET",
+      headers: { "accept": "application/json", "authorization": authorization },
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: "no-store"
+    });
+    const payload = await response.json().catch(() => ({ ok: false, message: "Backend returned invalid JSON" }));
+    if (response.ok) {
+      PRIVATE_GET_CACHE.set(cacheKey, { payload, status: response.status, expiresAt: Date.now() + 4000 });
+      if (PRIVATE_GET_CACHE.size > 500) {
+        for (const [key, value] of PRIVATE_GET_CACHE) {
+          if (!value.promise && value.expiresAt <= Date.now()) PRIVATE_GET_CACHE.delete(key);
+        }
+        while (PRIVATE_GET_CACHE.size > 500) PRIVATE_GET_CACHE.delete(PRIVATE_GET_CACHE.keys().next().value);
+      }
+    } else {
+      PRIVATE_GET_CACHE.delete(cacheKey);
+    }
+    return json(payload, response.status, { "x-blessing-private-cache": "MISS" });
+  })();
+  PRIVATE_GET_CACHE.set(cacheKey, { promise: pending });
+  try {
+    return await pending;
+  } catch (error) {
+    PRIVATE_GET_CACHE.delete(cacheKey);
+    throw error;
+  }
+}
+
 async function isBlessingOwner(request) {
   const auth = request.headers.get("authorization") || "";
   if (!auth.startsWith("Bearer ")) return false;
@@ -31,14 +75,7 @@ async function memberBackendProxy(request, backendPath) {
     return json({ ok: false, message: "กรุณาเข้าสู่ระบบก่อน" }, 401);
   }
   try {
-    const response = await fetch("https://blessing-webull-realtime-djfm.onrender.com" + backendPath, {
-      method: request.method,
-      headers: { "accept": "application/json", "authorization": authorization },
-      signal: AbortSignal.timeout(25000),
-      cache: "no-store"
-    });
-    const payload = await response.json().catch(() => ({ ok: false, message: "Backend returned invalid JSON" }));
-    return json(payload, response.status);
+    return await cachedPrivateBackendGet(authorization, backendPath, 25000);
   } catch (error) {
     console.error("member_backend_proxy_failed", backendPath, error?.message || error);
     return json({
@@ -107,6 +144,9 @@ async function binanceThLiveProxy(request, backendPath, method = "GET", body = u
   if (!authorization.startsWith("Bearer ")) return json({ ok:false, message:"กรุณาเข้าสู่ระบบก่อน" },401);
   if (!(await isBlessingOwner(request))) return json({ ok:false, message:"ต้องเข้าสู่ระบบด้วยบัญชี Super Admin ของ BLESSING" },403);
   try {
+    if (method === "GET" && body === undefined) {
+      return await cachedPrivateBackendGet(authorization, backendPath, 30000);
+    }
     const response = await fetch("https://blessing-webull-realtime-djfm.onrender.com" + backendPath, {
       method,
       headers: { "accept":"application/json", "authorization":authorization, ...(body !== undefined ? {"content-type":"application/json"} : {}) },
