@@ -8745,7 +8745,8 @@ def _niwat_futures_paper_cycle():
             "status":"running" if portfolio.get("enabled") else "paused",
             "lastCycleAt":datetime.now(timezone.utc).isoformat(),
             "positionsChecked":checked,"entriesOpened":entries,"lastError":None,
-            "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),\n            "fundingReady":bool(funding_ready),
+            "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
+            "fundingReady":bool(funding_ready),
             "strategy":"BALANCED_MULTI_STRATEGY_USDM_PAPER","leverage":1,
             "liveOrdersEnabled":False,"portfolioId":pid
         })
