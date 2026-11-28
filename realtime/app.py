@@ -8336,45 +8336,6 @@ def _niwat_futures_mark_price(symbol: str) -> float:
         raise ValueError("INVALID_FUTURES_MARK_PRICE")
     return price
 
-def _niwat_futures_strategy_match(row: dict):
-    """Choose the best regime-matched setup from fresh closed Binance candles."""
-    try:
-        price=float(row.get("price") or row.get("lastPrice") or 0)
-        m1,m5,m15,m60=[float(row.get(k) or 0) for k in ("m1","m5","m15","m60")]
-        rvol=float(row.get("rvol") or 0); spread=float(row.get("spreadPct") or 999)
-        atr=float(row.get("atrStopPct") or 0); rsi=float(row.get("rsi14") or 50)
-        width=float(row.get("rangeWidthPct") or 0)
-    except (TypeError,ValueError):
-        return None
-    symbol=str(row.get("symbol") or "").upper()
-    if (price<=0 or not symbol.endswith("USDT") or row.get("exchangeSymbol")!=symbol
-        or row.get("source")!="Binance TH Spot API"
-        or float(row.get("candleAgeSeconds") or 999999)>90
-        or not (0<spread<=0.35) or not (0.8<=atr<=2.0)
-        or float(row.get("quoteVolume24h") or 0)<float(ALTCOIN_ENTRY_MIN_QUOTE_VOLUME)):
-        return None
-    choices=[]
-    def add(strategy,side,score,reason):
-        if score>=70:
-            choices.append({"strategy":strategy,"side":side,"score":min(100,round(score)),
-                            "reason":reason,"atrStopPct":atr})
-    if row.get("fastEntry") is True and m1>0 and m5>=0.10 and m15>0 and rvol>=1.5:
-        add("MOMENTUM","long",72+min(18,rvol*3)+min(10,max(0,m5)*2),"แรงส่งหลายกรอบเวลาและวอลุ่มสนับสนุน")
-    if row.get("trendAligned") is True and row.get("pullbackReclaim") is True and m15>0 and m60>0 and 45<=rsi<=68:
-        add("TREND_FOLLOWING","long",76+min(12,rvol*3),"แนวโน้มขึ้นและยืนกลับเหนือ EMA20")
-    if row.get("trendDownAligned") is True and row.get("pullbackReject") is True and m15<0 and m60<0 and 32<=rsi<=55:
-        add("TREND_FOLLOWING","short",76+min(12,rvol*3),"แนวโน้มลงและไม่ผ่าน EMA20")
-    if row.get("breakoutRetest") is True and m5>0 and m15>0 and rvol>=1.2:
-        add("BREAKOUT","long",78+min(12,rvol*3),"ทะลุกรอบและรีเทสต์แนวต้านเดิมสำเร็จ")
-    if row.get("breakdown") is True and row.get("pullbackReject") is True and m5<0 and m15<0 and rvol>=1.2:
-        add("BREAKOUT","short",78+min(12,rvol*3),"หลุดกรอบและรีเทสต์แนวรับเดิมไม่ผ่าน")
-    if 0<width<=4 and row.get("rangeLongReversal") is True and rsi<=38:
-        add("MEAN_REVERSION","long",72+min(15,(38-rsi)*0.8),"กลับตัวบริเวณขอบล่างของกรอบ")
-    if 0<width<=4 and row.get("rangeShortReversal") is True and rsi>=62:
-        add("MEAN_REVERSION","short",72+min(15,(rsi-62)*0.8),"กลับตัวบริเวณขอบบนของกรอบ")
-    return max(choices,key=lambda x:(x["score"],x["strategy"])) if choices else None
-
-
 def _niwat_futures_paper_cycle():
     if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
         return
@@ -8417,25 +8378,22 @@ def _niwat_futures_paper_cycle():
             evaluations=[]
             for row in rows:
                 symbol=str(row.get("symbol") or "").upper()
-                decision=_niwat_futures_strategy_match(row)
+                decision=_blessing_fast_momentum_decision(row)
                 evaluations.append({
-                    "symbol":symbol,"decision":"PAPER_CANDIDATE" if decision else "NO_SIGNAL",
-                    "strategy":(decision or {}).get("strategy"),
-                    "direction":(decision or {}).get("side","—"),
-                    "opportunityScore":(decision or {}).get("score"),
-                    "reason":(decision or {}).get("reason") or "ไม่ผ่านเกณฑ์กลยุทธ์/ความเสี่ยง",
+                    "symbol":symbol,
+                    "decision":decision.get("decision","SKIP"),
+                    "reason":decision.get("reason"),
+                    "opportunityScore":decision.get("opportunityScore"),
                     "evaluatedAt":datetime.now(timezone.utc).isoformat()
                 })
-                if decision: ranked.append((row,decision))
-            ranked.sort(key=lambda x:float(x[1].get("score") or 0),reverse=True)
+                if decision.get("decision")=="ENTER_LONG":
+                    ranked.append((row,decision))
+            ranked.sort(key=lambda x:float(x[1].get("opportunityScore") or 0),reverse=True)
             NIWAT_FUTURES_STATE["lastEvaluations"]=evaluations[:50]
             NIWAT_FUTURES_STATE["strategyHistory"]=(NIWAT_FUTURES_STATE.get("strategyHistory") or [])[-29:]+[{
                 "at":datetime.now(timezone.utc).isoformat(),"scannerFresh":bool(fresh),
                 "scannerAgeSeconds":round(age,1),"evaluated":len(rows),"qualified":len(ranked),
-                "strategyCounts":{n:sum(1 for _,d in ranked if d.get("strategy")==n)
-                                  for n in ("MOMENTUM","TREND_FOLLOWING","BREAKOUT","MEAN_REVERSION")},
-                "topCandidates":[{"symbol":str(r.get("symbol") or "").upper(),"score":d.get("score"),
-                                  "strategy":d.get("strategy"),"direction":d.get("side"),"reason":d.get("reason")}
+                "topCandidates":[{"symbol":str(r.get("symbol") or "").upper(),"score":d.get("opportunityScore"),"reason":d.get("reason")}
                                  for r,d in ranked[:8]]
             }]
             for row,decision in ranked:
@@ -8449,21 +8407,18 @@ def _niwat_futures_paper_cycle():
                     continue
                 try:
                     price=_niwat_futures_mark_price(symbol)
-                    side=str(decision.get("side") or "").lower()
-                    stop_pct=float(decision.get("atrStopPct") or 0)/100
-                    if side not in ("long","short") or not (0.008<=stop_pct<=0.02):
-                        continue
-                    stop=price*(1-stop_pct if side=="long" else 1+stop_pct)
-                    target=price*(1+2*stop_pct if side=="long" else 1-2*stop_pct)
+                    stop=price*0.988
+                    target=price*1.024
                     risk_budget=float(portfolio["initial_capital"])*0.005
-                    qty=risk_budget/abs(price-stop)
+                    qty=risk_budget/(price-stop)
                     available=float(portfolio.get("available_margin") or 0)
                     max_qty=max(0,available*0.80/price)
-                    qty=round(min(qty,max_qty),8)
+                    qty=min(qty,max_qty)
+                    qty=round(qty,8)
                     if qty<=0 or qty*price<5:
                         continue
                     _sb_rpc("blessing_futures_paper_order", {
-                        "p_user_id":NIWAT_FUTURES_USER_ID,"p_symbol":symbol,"p_side":side,
+                        "p_user_id":NIWAT_FUTURES_USER_ID,"p_symbol":symbol,"p_side":"long",
                         "p_quantity":qty,"p_price":price,"p_stop_loss":stop,"p_take_profit":target
                     })
                     NIWAT_FUTURES_LAST_ENTRIES[cooldown]=time.time()
@@ -8477,7 +8432,7 @@ def _niwat_futures_paper_cycle():
             "lastCycleAt":datetime.now(timezone.utc).isoformat(),
             "positionsChecked":checked,"entriesOpened":entries,"lastError":None,
             "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
-            "strategy":"DYNAMIC_4_STRATEGY_USDM_PAPER","strategies":["MOMENTUM","TREND_FOLLOWING","BREAKOUT","MEAN_REVERSION"],"leverage":1,
+            "strategy":"FAST_MOMENTUM_USDM_PAPER","leverage":1,
             "liveOrdersEnabled":False,"portfolioId":pid
         })
     except Exception as exc:
