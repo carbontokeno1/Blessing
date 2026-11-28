@@ -125,11 +125,15 @@ begin
    raise exception 'INVALID_FUNDING_SETTLEMENT';
  end if;
  select * into vp from public.blessing_futures_paper_positions
-  where id=p_position_id and user_id=p_user_id for update;
+  where id=p_position_id and user_id=p_user_id;
  if not found then raise exception 'FUNDING_POSITION_NOT_FOUND'; end if;
+ -- Match order RPC lock order: portfolio first, then position.
  select * into v from public.blessing_futures_paper_portfolios
   where id=vp.portfolio_id and user_id=p_user_id and mode='paper' for update;
  if not found then raise exception 'FUTURES_PAPER_NOT_INITIALIZED'; end if;
+ select * into vp from public.blessing_futures_paper_positions
+  where id=p_position_id and user_id=p_user_id for update;
+ if not found then raise exception 'FUNDING_POSITION_NOT_FOUND'; end if;
  fee:=vp.quantity*p_mark_price*p_funding_rate*case when vp.side='long' then 1 else -1 end;
  insert into public.blessing_futures_paper_funding_ledger(
   portfolio_id,user_id,position_id,symbol,funding_timestamp,funding_rate,mark_price,funding_fee
