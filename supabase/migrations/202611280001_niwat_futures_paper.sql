@@ -50,6 +50,7 @@ create index if not exists blessing_futures_funding_user_time on public.blessing
 alter table public.blessing_futures_paper_portfolios enable row level security;
 alter table public.blessing_futures_paper_positions enable row level security;
 alter table public.blessing_futures_paper_orders enable row level security;
+alter table public.blessing_futures_paper_funding_ledger enable row level security;
 revoke all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders,public.blessing_futures_paper_funding_ledger from anon,authenticated;
 grant all on public.blessing_futures_paper_portfolios,public.blessing_futures_paper_positions,public.blessing_futures_paper_orders,public.blessing_futures_paper_funding_ledger to service_role;
 insert into public.blessing_futures_paper_portfolios(user_id,initial_capital,wallet_balance,available_margin,leverage,enabled)
