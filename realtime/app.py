@@ -8542,6 +8542,56 @@ async def niwat_futures_paper_worker_startup():
     NIWAT_FUTURES_WORKER_THREAD.start()
 
 
+def _niwat_futures_settle_position_funding(position: dict) -> int:
+    """Idempotently settle Binance USD-M funding events already published for an open paper position."""
+    position_id=str(position.get("id") or "")
+    symbol=str(position.get("symbol") or "").upper()
+    if not position_id or not symbol.endswith("USDT"):
+        raise ValueError("INVALID_FUNDING_POSITION")
+    prior=_sb_rest("blessing_futures_paper_funding_ledger",{
+        "select":"funding_timestamp","position_id":"eq."+position_id,
+        "order":"funding_timestamp.desc","limit":"1"
+    }) or []
+    if prior:
+        cursor=datetime.fromisoformat(str(prior[0]["funding_timestamp"]).replace("Z","+00:00"))
+        start_ms=int(cursor.timestamp()*1000)+1
+    else:
+        opened=datetime.fromisoformat(str(position.get("opened_at")).replace("Z","+00:00"))
+        start_ms=int(opened.timestamp()*1000)
+    now_ms=int(time.time()*1000)
+    if start_ms>now_ms:
+        return 0
+    response=requests.get("https://fapi.binance.com/fapi/v1/fundingRate",
+                         params={"symbol":symbol,"startTime":start_ms,"endTime":now_ms,"limit":100},
+                         timeout=(4,10))
+    response.raise_for_status()
+    rows=response.json()
+    if not isinstance(rows,list):
+        raise RuntimeError("INVALID_BINANCE_FUNDING_RESPONSE")
+    settled=0
+    for item in rows:
+        try:
+            funding_ms=int(item.get("fundingTime") or 0)
+            rate=float(item.get("fundingRate"))
+            mark=float(item.get("markPrice") or 0)
+        except (TypeError,ValueError):
+            raise RuntimeError("INVALID_BINANCE_FUNDING_RECORD")
+        if funding_ms<start_ms or funding_ms>now_ms:
+            continue
+        if not math.isfinite(rate) or abs(rate)>0.05 or not math.isfinite(mark) or mark<=0:
+            raise RuntimeError("INVALID_BINANCE_FUNDING_MARK_OR_RATE")
+        result=_sb_rpc("blessing_futures_paper_settle_funding",{
+            "p_user_id":NIWAT_FUTURES_USER_ID,
+            "p_position_id":position_id,
+            "p_funding_timestamp":datetime.fromtimestamp(funding_ms/1000,tz=timezone.utc).isoformat(),
+            "p_funding_rate":rate,
+            "p_mark_price":mark
+        })
+        if isinstance(result,dict) and result.get("ok") and not result.get("duplicate"):
+            settled+=1
+    return settled
+
+
 def _niwat_futures_paper_cycle():
     if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
         return
@@ -8562,7 +8612,15 @@ def _niwat_futures_paper_cycle():
             "status":"eq.open","limit":"20"
         }) or []
         checked=0
+        funding_ready=True
+        funding_settled=0
         for pos in open_rows:
+            try:
+                funding_settled+=_niwat_futures_settle_position_funding(pos)
+            except Exception as exc:
+                funding_ready=False
+                NIWAT_FUTURES_STATE["fundingError"]=type(exc).__name__
+                log.error("NIWAT Futures funding settlement unavailable %s (%s)",pos.get("symbol"),type(exc).__name__)
             try:
                 price=_niwat_futures_mark_price(pos["symbol"])
                 _sb_rpc("blessing_futures_paper_mark", {
@@ -8571,6 +8629,9 @@ def _niwat_futures_paper_cycle():
                 checked+=1
             except Exception as exc:
                 log.warning("NIWAT Futures Paper mark unavailable %s (%s)",pos.get("symbol"),type(exc).__name__)
+        if funding_ready:
+            NIWAT_FUTURES_STATE["fundingError"]=None
+        NIWAT_FUTURES_STATE["fundingSettlementsLastCycle"]=funding_settled
         entries=0
         scan=_niwat_usdm_futures_scanner(0)
         try:
@@ -8582,7 +8643,7 @@ def _niwat_futures_paper_cycle():
                     and int(scan.get("evaluated") or 0)>0)
         NIWAT_FUTURES_STATE["entryBlockReason"]=None if fresh else "USD_M_FUTURES_SIGNAL_FEED_STALE_OR_UNAVAILABLE"
         NIWAT_FUTURES_STATE["spotScannerFreshForDisplayOnly"]=False
-        if portfolio.get("enabled") and fresh:
+        if portfolio.get("enabled") and fresh and funding_ready:
             rows=scan.get("candidates") or []
             ranked=[]
             evaluations=[]
@@ -8684,7 +8745,7 @@ def _niwat_futures_paper_cycle():
             "status":"running" if portfolio.get("enabled") else "paused",
             "lastCycleAt":datetime.now(timezone.utc).isoformat(),
             "positionsChecked":checked,"entriesOpened":entries,"lastError":None,
-            "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
+            "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),\n            "fundingReady":bool(funding_ready),
             "strategy":"BALANCED_MULTI_STRATEGY_USDM_PAPER","leverage":1,
             "liveOrdersEnabled":False,"portfolioId":pid
         })
