@@ -8325,13 +8325,14 @@ NIWAT_FUTURES_STATE = {"status":"paper_only","lastCycleAt":None,"entriesOpened":
 NIWAT_FUTURES_LOCK = threading.Lock()
 
 def _niwat_futures_mark_price(symbol: str) -> float:
+    """Return Binance USD-M Futures mark price (not last-trade ticker price)."""
     if not symbol.endswith("USDT") or not symbol[:-4].isalnum():
         raise ValueError("INVALID_FUTURES_SYMBOL")
-    response = requests.get("https://fapi.binance.com/fapi/v1/ticker/price",
+    response = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex",
                             params={"symbol":symbol}, timeout=(4,8))
     response.raise_for_status()
     payload = response.json()
-    price = float(payload.get("price") or 0)
+    price = float(payload.get("markPrice") or 0)
     if not math.isfinite(price) or price <= 0:
         raise ValueError("INVALID_FUTURES_MARK_PRICE")
     return price
@@ -8371,7 +8372,12 @@ def _niwat_futures_paper_cycle():
             age=(datetime.now(timezone.utc)-datetime.fromisoformat(str(scan.get("updatedAt")).replace("Z","+00:00"))).total_seconds()
         except Exception:
             age=999999
-        fresh=(scan.get("status")=="ok" and scan.get("provider")=="Binance TH Spot API" and 0<=age<=90)
+        # Fail closed: the legacy discovery scanner is Binance TH Spot, not
+        # USD-M Futures contract data. Never open Futures positions from Spot signals.
+        spot_scan_fresh=(scan.get("status")=="ok" and scan.get("provider")=="Binance TH Spot API" and 0<=age<=90)
+        fresh=False
+        NIWAT_FUTURES_STATE["entryBlockReason"]="USD_M_FUTURES_SIGNAL_FEED_NOT_IMPLEMENTED"
+        NIWAT_FUTURES_STATE["spotScannerFreshForDisplayOnly"]=bool(spot_scan_fresh)
         if portfolio.get("enabled") and fresh:
             rows=scan.get("candidates") or []
             ranked=[]
