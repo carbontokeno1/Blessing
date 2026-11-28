@@ -8787,6 +8787,11 @@ def niwat_futures_paper_status(request: Request):
     funding=float(p.get("funding_paid") or 0)
     unrealized=sum(float(x.get("unrealized_pnl") or 0) for x in positions)
     equity=float(p.get("wallet_balance") or 0)+unrealized
+    funding_rows=_sb_rest("blessing_futures_paper_funding_ledger",{
+        "select":"funding_fee,funding_timestamp","portfolio_id":"eq."+str(p["id"]),
+        "funding_timestamp":"gte."+datetime(1970,1,1,tzinfo=timezone.utc).isoformat(),
+        "order":"funding_timestamp.asc","limit":"10000"
+    }) or []
     wins=sum(1 for x in closed_rows if float(x.get("realized_pnl") or 0)>0)
     closed=len(closed_rows)
     bangkok_now=datetime.now(ZoneInfo("Asia/Bangkok"))
@@ -8794,6 +8799,18 @@ def niwat_futures_paper_status(request: Request):
     month_start=day_start.replace(day=1)
     daily_realized=0.0
     monthly_realized=0.0
+    daily_funding=0.0
+    monthly_funding=0.0
+    for event in funding_rows:
+        try:
+            event_at=datetime.fromisoformat(str(event.get("funding_timestamp")).replace("Z","+00:00")).astimezone(ZoneInfo("Asia/Bangkok"))
+            event_fee=float(event.get("funding_fee") or 0)
+            if event_at>=day_start:
+                daily_funding+=event_fee
+            if event_at>=month_start:
+                monthly_funding+=event_fee
+        except Exception:
+            continue
     curve=float(p.get("initial_capital") or 0)
     peak=curve
     max_drawdown=0.0
@@ -8816,7 +8833,10 @@ def niwat_futures_paper_status(request: Request):
         "equity":equity,"netPnl":realized+unrealized-funding,
         "realizedPnl":realized,"unrealizedPnl":unrealized,
         "dailyRealizedNetPnl":daily_realized,"monthlyRealizedNetPnl":monthly_realized,
-        "feesPaid":fees,"fundingPaid":funding,"fundingModel":"NOT_YET_SETTLED",
+        "dailyFundingPaid":daily_funding,"monthlyFundingPaid":monthly_funding,
+        "dailyNetPnl":daily_realized+unrealized-daily_funding,
+        "monthlyNetPnl":monthly_realized+unrealized-monthly_funding,
+        "feesPaid":fees,"fundingPaid":funding,"fundingModel":"BINANCE_USDM_FUNDING_LEDGER",
         "winRate":(wins/closed*100 if closed else None),"closedTrades":closed,
         "winningTrades":wins,"openPositions":len(positions),
         "maxClosedTradeDrawdownPct":max_drawdown,
