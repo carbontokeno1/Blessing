@@ -8394,7 +8394,7 @@ def _niwat_futures_mark_price(symbol: str) -> float:
         if entry and 0 <= time.time() - entry[1] <= 15 and time.time() >= float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0):
             return entry[0]
         raise RuntimeError("STALE_FUTURES_MARK_STREAM")
-    response = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex",
+    response = _niwat_futures_public_get("https://fapi.binance.com/fapi/v1/premiumIndex",
                             params={"symbol":symbol}, timeout=(4,8))
     response.raise_for_status()
     payload = response.json()
@@ -8403,6 +8403,26 @@ def _niwat_futures_mark_price(symbol: str) -> float:
         raise ValueError("INVALID_FUTURES_MARK_PRICE")
     return price
 
+
+NIWAT_FUTURES_HTTP_LOCK = threading.RLock()
+
+def _niwat_futures_public_get(url, **kwargs):
+    """Share rate-limit protection across scanner, mark and funding requests."""
+    with NIWAT_FUTURES_HTTP_LOCK:
+        if time.time() < float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0):
+            raise RuntimeError("BINANCE_USDM_IP_COOLDOWN")
+        response = requests.get(url, **kwargs)
+        if response.status_code in (418, 429):
+            try:
+                retry = int(float(response.headers.get("Retry-After")))
+            except (TypeError, ValueError, OverflowError):
+                retry = 21600 if response.status_code == 418 else 120
+            cooldown = max(60 if response.status_code == 418 else 30, retry)
+            NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": None,
+                "blocked_until": time.time() + cooldown})
+            log.warning("NIWAT USD-M Futures HTTP %s; shared cooldown %s seconds", response.status_code, cooldown)
+        response.raise_for_status()
+        return response
 
 NIWAT_FUTURES_SCAN_LOCK = threading.Lock()
 NIWAT_FUTURES_SCAN_CACHE = {"at": 0.0, "payload": None}
@@ -8436,7 +8456,7 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
         base = "https://fapi.binance.com"
         def get_json(path, params=None):
             # Avoid sharing mutable Session state across candle worker threads.
-            response = requests.get(base + path, params=params, headers={"User-Agent": "BLESSING-Paper/1.0"}, timeout=(4, 10))
+            response = _niwat_futures_public_get(base + path, params=params, headers={"User-Agent": "BLESSING-Paper/1.0"}, timeout=(4, 10))
             response.raise_for_status()
             payload = response.json()
             if isinstance(payload, dict) and payload.get("code") not in (None, 0):
@@ -8594,7 +8614,7 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                     max(60, min(259200, retry_after)) if status_code == 418
                     else max(30, min(3600, retry_after))
                 )
-                blocked_until = time.time() + cooldown_seconds
+                blocked_until = max(time.time() + cooldown_seconds, float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0))
                 NIWAT_FUTURES_SCAN_CACHE.update({
                     "at": time.time(), "blocked_until": blocked_until,
                     "payload": None
@@ -8690,7 +8710,7 @@ def _niwat_futures_settle_position_funding(position: dict) -> int:
     now_ms=int(time.time()*1000)
     if start_ms>now_ms:
         return 0
-    response=requests.get("https://fapi.binance.com/fapi/v1/fundingRate",
+    response=_niwat_futures_public_get("https://fapi.binance.com/fapi/v1/fundingRate",
                          params={"symbol":symbol,"startTime":start_ms,"endTime":now_ms,"limit":100},
                          timeout=(4,10))
     response.raise_for_status()
