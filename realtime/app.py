@@ -8411,17 +8411,22 @@ def _niwat_futures_public_get(url, **kwargs):
     with NIWAT_FUTURES_HTTP_LOCK:
         if time.time() < float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0):
             raise RuntimeError("BINANCE_USDM_IP_COOLDOWN")
-        response = requests.get(url, **kwargs)
-        if response.status_code in (418, 429):
-            try:
-                retry = int(float(response.headers.get("Retry-After")))
-            except (TypeError, ValueError, OverflowError):
-                retry = 21600 if response.status_code == 418 else 120
-            cooldown = max(60 if response.status_code == 418 else 30, retry)
-            NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": None,
-                "blocked_until": time.time() + cooldown})
-            log.warning("NIWAT USD-M Futures HTTP %s; shared cooldown %s seconds", response.status_code, cooldown)
-        response.raise_for_status()
+        try:
+            response = requests.get(url, **kwargs)
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            status = getattr(exc.response, "status_code", None)
+            if status in (418, 429):
+                headers = getattr(exc.response, "headers", {}) or {}
+                try:
+                    retry = int(float(headers.get("Retry-After")))
+                except (TypeError, ValueError, OverflowError):
+                    retry = 21600 if status == 418 else 120
+                cooldown = max(60 if status == 418 else 30, retry)
+                NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": None,
+                    "blocked_until": time.time() + cooldown})
+                log.warning("NIWAT USD-M Futures HTTP %s; shared cooldown %s seconds", status, cooldown)
+            raise
         return response
 
 NIWAT_FUTURES_SCAN_LOCK = threading.Lock()
