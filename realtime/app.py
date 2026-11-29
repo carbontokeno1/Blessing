@@ -2998,6 +2998,23 @@ def webull_trading_account(request: Request, refresh: bool = False):
         raise HTTPException(status_code=503, detail={"code":"WEBULL_TRADING_API_NOT_READY","errorType":type(exc).__name__,"message":"ตรวจสอบ Trading API ไม่สำเร็จ; ระบบยังไม่ส่งคำสั่งซื้อขายเงินจริง"})
 
 
+@app.get("/webull/trading/readiness")
+def webull_trading_readiness(request: Request):
+    """Owner-only readiness report; never sends broker orders."""
+    _binance_th_owner_auth(request)
+    with _WEBULL_SHARED_API_CLIENT_LOCK:
+        client_ready = _WEBULL_SHARED_API_CLIENT is not None
+    age = time.time() - _WEBULL_TRADING_ACCOUNT_CACHE_AT
+    account_verified = bool(_WEBULL_TRADING_ACCOUNT_CACHE and 0 <= age <= 60)
+    return {"provider": "Webull", "environment": "production",
+            "credentialsConfigured": bool(APP_KEY and APP_SECRET),
+            "authClientReady": client_ready,
+            "accountRecentlyVerified": account_verified,
+            "accountVerificationAgeSeconds": round(age, 1) if _WEBULL_TRADING_ACCOUNT_CACHE else None,
+            "marketDataEntitlementVerified": False,
+            "liveOrderExecutionEnabled": False,
+            "status": "PREPARATION_ONLY"}
+
 register_member_capital_routes(app, _binance_th_owner_auth, _sb_rest, _sb_rpc)
 register_member_access_routes(app, _binance_th_owner_auth, _sb_rest, _sb_rpc, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
