@@ -8384,6 +8384,21 @@ async def _niwat_futures_mark_stream_shutdown():
         except asyncio.CancelledError:
             pass
 
+@app.get("/niwat/futures-paper/feed-health")
+def niwat_futures_feed_health():
+    now = time.time()
+    with NIWAT_FUTURES_MARK_LOCK:
+        ages = [now - entry[1] for entry in NIWAT_FUTURES_MARK_CACHE.values()]
+    fresh = [age for age in ages if 0 <= age <= 15]
+    cooldown = max(0, float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0) - now)
+    return {"provider": "Binance USD-M Futures",
+            "streamEnabled": NIWAT_FUTURES_MARK_STREAM_ENABLED,
+            "freshSymbols": len(fresh),
+            "newestAgeSeconds": round(min(fresh), 3) if fresh else None,
+            "cooldownSeconds": math.ceil(cooldown),
+            "status": "source_cooldown" if cooldown else ("fresh" if fresh else "unavailable"),
+            "liveOrdersEnabled": False}
+
 def _niwat_futures_mark_price(symbol: str) -> float:
     """Return Binance USD-M Futures mark price (not last-trade ticker price)."""
     if not symbol.endswith("USDT") or not symbol[:-4].isalnum():
