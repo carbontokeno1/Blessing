@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -8350,10 +8350,9 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
             return result
 
         base = "https://fapi.binance.com"
-        session = requests.Session()
-        session.headers.update({"User-Agent": "BLESSING-Paper/1.0"})
         def get_json(path, params=None):
-            response = session.get(base + path, params=params, timeout=(4, 10))
+            # Avoid sharing mutable Session state across candle worker threads.
+            response = requests.get(base + path, params=params, headers={"User-Agent": "BLESSING-Paper/1.0"}, timeout=(4, 10))
             response.raise_for_status()
             payload = response.json()
             if isinstance(payload, dict) and payload.get("code") not in (None, 0):
@@ -8630,6 +8629,30 @@ def _niwat_usdm_fast_momentum_decision(row: dict):
             "marketRegime":"FAST_MOMENTUM","netEdgeProxyPct":None,
             "estimatedRoundTripCostPct":None,"fastMomentumPct":float(m5),
             "relativeVolume":float(rvol),"breakoutConfirmed":True}
+
+
+def _niwat_futures_size_quantity(price, stop_price, risk_budget, available_margin,
+                                  initial_capital, quantity_step, min_quantity, min_notional):
+    """Size a 1x isolated Paper position while preserving 20% of initial capital."""
+    try:
+        price_d = Decimal(str(price)); stop_d = Decimal(str(stop_price))
+        risk_d = Decimal(str(risk_budget)); available_d = Decimal(str(available_margin))
+        initial_d = Decimal(str(initial_capital)); step_d = Decimal(str(quantity_step))
+        min_qty_d = Decimal(str(min_quantity)); min_notional_d = Decimal(str(min_notional))
+        values = (price_d, stop_d, risk_d, available_d, initial_d, step_d, min_qty_d, min_notional_d)
+        if (not all(x.is_finite() for x in values) or price_d <= stop_d or stop_d <= 0 or risk_d <= 0 or step_d <= 0):
+            return 0.0
+        reserve = initial_d * Decimal("0.20")
+        spendable = max(Decimal("0"), available_d - reserve)
+        qty_by_risk = risk_d * Decimal("0.995") / (price_d - stop_d)
+        qty_by_margin = spendable / (price_d * Decimal("1.0005"))
+        raw_qty = min(qty_by_risk, qty_by_margin)
+        qty = (raw_qty / step_d).to_integral_value(rounding=ROUND_DOWN) * step_d
+        if qty < min_qty_d or qty * price_d < min_notional_d or (price_d - stop_d) * qty > risk_d:
+            return 0.0
+        return float(qty)
+    except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+        return 0.0
 
 
 def _niwat_futures_paper_cycle():
