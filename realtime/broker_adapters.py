@@ -50,7 +50,7 @@ def _binance_account_snapshot() -> dict:
     # Binance TH documents account information at /api/v1/accountV2 and
     # authenticates this read endpoint with X-MBX-APIKEY. Do not call Binance
     # Global /sapi routes from a Binance TH account integration.
-    api_key = os.getenv("BINANCE_TH_API_KEY", "").strip()
+    api_key = (os.getenv("BINANCE_TH_API_KEY", "").strip() or os.getenv("BINANCE_API_KEY", "").strip())
     if not api_key:
         return {"status": "not_configured", "credentialsConfigured": False}
 
