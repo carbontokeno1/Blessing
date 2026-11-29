@@ -14,6 +14,20 @@ create table if not exists public.blessing_futures_paper_funding_ledger (
  created_at timestamptz not null default now(),
  unique(position_id,funding_timestamp)
 );
+alter table public.blessing_futures_paper_funding_ledger add column if not exists quantity numeric(30,12);
+alter table public.blessing_futures_paper_funding_ledger add column if not exists side text;
+update public.blessing_futures_paper_funding_ledger l
+ set quantity=p.quantity, side=p.side
+ from public.blessing_futures_paper_positions p
+ where p.id=l.position_id and (l.quantity is null or l.side is null);
+alter table public.blessing_futures_paper_funding_ledger alter column quantity set not null;
+alter table public.blessing_futures_paper_funding_ledger alter column side set not null;
+do $ begin
+ if not exists (select 1 from pg_constraint where conname='blessing_futures_funding_side_check') then
+  alter table public.blessing_futures_paper_funding_ledger
+   add constraint blessing_futures_funding_side_check check(side in ('long','short'));
+ end if;
+end $;
 create index if not exists blessing_futures_funding_user_time
  on public.blessing_futures_paper_funding_ledger(user_id,funding_timestamp desc);
 alter table public.blessing_futures_paper_funding_ledger enable row level security;
@@ -114,7 +128,7 @@ begin
  select coalesce(sum(funding_fee),0) into v_funding
   from public.blessing_futures_paper_funding_ledger
   where portfolio_id=new.portfolio_id and funding_timestamp>=v_day_start;
- v_daily_net:=v_realized+v_unrealized-v_funding;
+ v_daily_net:=v_realized+v_unrealized-v_funding-coalesce(new.entry_fee,0);
  if v_daily_net<=-(v_portfolio.initial_capital*v_portfolio.max_daily_loss_pct/100) then
   raise exception 'DAILY_LOSS_LIMIT_INCLUDES_UNREALIZED_AND_FUNDING';
  end if;
