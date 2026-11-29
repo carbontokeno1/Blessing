@@ -52,22 +52,17 @@ class UsdmFuturesScannerTests(unittest.TestCase):
                 return None
             def json(self):
                 return self.payload
-        class FakeSession:
-            def __init__(self):
-                self.headers = {}
-            def get(self, url, params=None, timeout=None):
-                if url.endswith("/exchangeInfo"):
-                    return FakeResponse(exchange)
-                if url.endswith("/ticker/24hr"):
-                    return FakeResponse(ticker)
-                if url.endswith("/ticker/bookTicker"):
-                    return FakeResponse(books)
-                if url.endswith("/klines"):
-                    self.last_kline_symbol = params["symbol"]
-                    return FakeResponse(bars)
-                raise AssertionError("Unexpected endpoint: " + url)
-        fake_session = FakeSession()
-        with patch.object(blessing_app.requests, "Session", return_value=fake_session):
+        def fake_get(url, params=None, headers=None, timeout=None):
+            if url.endswith("/exchangeInfo"):
+                return FakeResponse(exchange)
+            if url.endswith("/ticker/24hr"):
+                return FakeResponse(ticker)
+            if url.endswith("/ticker/bookTicker"):
+                return FakeResponse(books)
+            if url.endswith("/klines"):
+                return FakeResponse(bars)
+            raise AssertionError("Unexpected endpoint: " + url)
+        with patch.object(blessing_app.requests, "get", side_effect=fake_get):
             result = blessing_app._niwat_usdm_futures_scanner(refresh=1)
         self.assertEqual(result["provider"], "Binance USD-M Futures")
         self.assertEqual(result["market"], "USD_M_PERPETUAL")
@@ -77,18 +72,42 @@ class UsdmFuturesScannerTests(unittest.TestCase):
         self.assertGreater(result["evaluated"], 0)
 
     def test_api_failure_fails_closed_without_candidates(self):
-        class FailedSession:
-            def __init__(self):
-                self.headers = {}
-            def get(self, *args, **kwargs):
-                raise TimeoutError("simulated timeout")
-        with patch.object(blessing_app.requests, "Session", return_value=FailedSession()):
+        def failed_get(*args, **kwargs):
+            raise TimeoutError("simulated timeout")
+        with patch.object(blessing_app.requests, "get", side_effect=failed_get):
             result = blessing_app._niwat_usdm_futures_scanner(refresh=1)
         self.assertEqual(result["status"], "source_error")
         self.assertEqual(result["provider"], "Binance USD-M Futures")
         self.assertEqual(result["candidates"], [])
         self.assertEqual(result["evaluated"], 0)
 
+
+
+    def test_position_sizing_keeps_300_usdt_reserve_and_respects_step(self):
+        qty = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=1500, initial_capital=1500,
+            quantity_step=0.25, min_quantity=0.25, min_notional=5
+        )
+        self.assertGreater(qty, 0)
+        self.assertAlmostEqual(qty / 0.25, round(qty / 0.25))
+        self.assertLessEqual(qty * 100 * 1.0005, 1200.000001)
+        self.assertLessEqual((100 - 99) * qty, 7.5)
+
+    def test_position_sizing_never_spends_the_initial_reserve(self):
+        qty = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=500, initial_capital=1500,
+            quantity_step=0.01, min_quantity=0.01, min_notional=5
+        )
+        self.assertGreater(qty, 0)
+        self.assertLessEqual(qty * 100 * 1.0005, 200.000001)
+        qty_at_reserve = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=300, initial_capital=1500,
+            quantity_step=0.01, min_quantity=0.01, min_notional=5
+        )
+        self.assertEqual(qty_at_reserve, 0.0)
 
     def test_futures_fast_momentum_accepts_only_futures_feed(self):
         row = {
