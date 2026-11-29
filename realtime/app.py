@@ -8347,14 +8347,14 @@ def _niwat_futures_mark_price(symbol: str) -> float:
 NIWAT_FUTURES_SCAN_LOCK = threading.Lock()
 NIWAT_FUTURES_SCAN_CACHE = {"at": 0.0, "payload": None}
 NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME = 10_000_000.0
-NIWAT_FUTURES_SCAN_MAX_PAIRS = 120
+NIWAT_FUTURES_SCAN_MAX_PAIRS = 30
 
 def _niwat_usdm_futures_scanner(refresh: int = 0):
     """Discover and score active Binance USD-M USDT perpetuals only; never use Spot data."""
     now = time.time()
     with NIWAT_FUTURES_SCAN_LOCK:
         cached = NIWAT_FUTURES_SCAN_CACHE.get("payload")
-        if cached and now - float(NIWAT_FUTURES_SCAN_CACHE.get("at") or 0) < 20 and not refresh:
+        if cached and now - float(NIWAT_FUTURES_SCAN_CACHE.get("at") or 0) < 180 and not refresh:
             result = dict(cached)
             result["cacheAgeSeconds"] = round(now - float(NIWAT_FUTURES_SCAN_CACHE["at"]), 1)
             return result
@@ -8469,7 +8469,7 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                     raise RuntimeError("BINANCE_USDM_INSUFFICIENT_CLOSED_CANDLES")
                 return parsed
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
                 futures = {pool.submit(fetch_candles, row): row for row in selected}
                 for future in concurrent.futures.as_completed(futures):
                     row = futures[future]
@@ -8518,7 +8518,18 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
         except requests.exceptions.HTTPError as exc:
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
             if status_code in (418, 429):
-                cooldown_seconds = 900 if status_code == 418 else 120
+                response_headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+                try:
+                    retry_after = int(float(response_headers.get("Retry-After")))
+                except (TypeError, ValueError):
+                    retry_after = 21600 if status_code == 418 else 120
+                # Honor Binance's server-provided ban window. If the header is
+                # absent on 418, fail closed for six hours rather than retrying
+                # every 15 minutes and potentially extending the IP ban.
+                cooldown_seconds = (
+                    max(60, min(259200, retry_after)) if status_code == 418
+                    else max(30, min(3600, retry_after))
+                )
                 blocked_until = time.time() + cooldown_seconds
                 NIWAT_FUTURES_SCAN_CACHE.update({
                     "at": time.time(), "blocked_until": blocked_until,
@@ -8819,6 +8830,22 @@ def _niwat_futures_paper_cycle():
             NIWAT_FUTURES_STATE["fundingError"]=None
         NIWAT_FUTURES_STATE["fundingSettlementsLastCycle"]=funding_settled
         entries=0
+        # A disabled Paper portfolio must not scan the exchange. Continue to
+        # mark/fund any existing positions above, then stop before market discovery.
+        if not portfolio.get("enabled"):
+            NIWAT_FUTURES_STATE.update({
+                "status":"paused",
+                "lastCycleAt":datetime.now(timezone.utc).isoformat(),
+                "positionsChecked":checked,
+                "entriesOpened":0,
+                "fundingSettlementsLastCycle":funding_settled,
+                "scannerFresh":False,
+                "scannerAgeSeconds":None,
+                "entryBlockReason":"PORTFOLIO_DISABLED",
+                "lastError":None,
+                "liveOrdersEnabled":False
+            })
+            return
         scan=_niwat_usdm_futures_scanner(0)
         try:
             age=(datetime.now(timezone.utc)-datetime.fromisoformat(str(scan.get("updatedAt")).replace("Z","+00:00"))).total_seconds()
