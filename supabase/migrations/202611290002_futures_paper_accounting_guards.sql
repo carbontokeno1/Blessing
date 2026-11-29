@@ -22,9 +22,10 @@ declare
   v_portfolio public.blessing_futures_paper_portfolios%rowtype;
   v_day_start timestamptz;
   v_realized numeric;
-  v_unrealized numeric;
+  v_open_stop_pnl numeric;
   v_funding numeric;
-  v_daily_net numeric;
+  v_new_stop_pnl numeric;
+  v_daily_worst numeric;
 begin
   select * into v_portfolio
   from public.blessing_futures_paper_portfolios
@@ -32,12 +33,17 @@ begin
   for update;
   if not found then raise exception 'FUTURES_PAPER_PORTFOLIO_NOT_FOUND'; end if;
 
-  v_day_start := date_trunc('day', now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok';
+  v_day_start := date_trunc('day',now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok';
   select coalesce(sum(realized_pnl),0) into v_realized
   from public.blessing_futures_paper_orders
   where portfolio_id=new.portfolio_id and realized_pnl is not null and created_at>=v_day_start;
 
-  select coalesce(sum(unrealized_pnl),0) into v_unrealized
+  -- Reserve the full remaining stop-loss risk of every open position, not just
+  -- its current mark-to-market loss. Include entry and estimated stop-exit fees.
+  select coalesce(sum(
+    -abs(entry_price-stop_loss_price)*quantity
+    -(entry_price+stop_loss_price)*quantity*0.0005
+  ),0) into v_open_stop_pnl
   from public.blessing_futures_paper_positions
   where portfolio_id=new.portfolio_id and status='open';
 
@@ -45,10 +51,11 @@ begin
   from public.blessing_futures_paper_funding_ledger
   where portfolio_id=new.portfolio_id and funding_timestamp>=v_day_start;
 
-  -- Include the prospective entry fee before allowing this position into the book.
-  v_daily_net := v_realized + v_unrealized - v_funding - coalesce(new.entry_fee,0);
-  if v_daily_net <= -(v_portfolio.initial_capital*v_portfolio.max_daily_loss_pct/100) then
-    raise exception 'DAILY_LOSS_LIMIT_INCLUDES_UNREALIZED_FUNDING_AND_ENTRY_FEE';
+  v_new_stop_pnl := -abs(new.entry_price-new.stop_loss_price)*new.quantity
+                    -(new.entry_price+new.stop_loss_price)*new.quantity*0.0005;
+  v_daily_worst := v_realized+v_open_stop_pnl+v_new_stop_pnl-v_funding;
+  if v_daily_worst <= -(v_portfolio.initial_capital*v_portfolio.max_daily_loss_pct/100) then
+    raise exception 'DAILY_LOSS_LIMIT_INCLUDES_ALL_OPEN_STOP_RISK_AND_FUNDING';
   end if;
   return new;
 end;
@@ -82,6 +89,8 @@ declare
   v_daily numeric;
   v_realized numeric;
   v_unrealized numeric;
+  v_open_stop_pnl numeric;
+  v_new_stop_pnl numeric;
   v_funding numeric;
   v_day_start timestamptz;
   v_gross numeric;
@@ -129,15 +138,20 @@ begin
     select coalesce(sum(realized_pnl),0) into v_realized
     from public.blessing_futures_paper_orders
     where portfolio_id=v.id and realized_pnl is not null and created_at>=v_day_start;
-    select coalesce(sum(unrealized_pnl),0) into v_unrealized
+    select coalesce(sum(
+      -abs(entry_price-stop_loss_price)*quantity
+      -(entry_price+stop_loss_price)*quantity*0.0005
+    ),0) into v_open_stop_pnl
     from public.blessing_futures_paper_positions
     where portfolio_id=v.id and status='open';
     select coalesce(sum(funding_fee),0) into v_funding
     from public.blessing_futures_paper_funding_ledger
     where portfolio_id=v.id and funding_timestamp>=v_day_start;
-    v_daily := v_realized + v_unrealized - v_funding - v_fee;
+    v_new_stop_pnl := -abs(p_price-p_stop_loss)*p_quantity
+                      -(p_price+p_stop_loss)*p_quantity*0.0005;
+    v_daily := v_realized + v_open_stop_pnl + v_new_stop_pnl - v_funding;
     if v_daily <= -(v.initial_capital*v.max_daily_loss_pct/100) then
-      raise exception 'DAILY_LOSS_LIMIT';
+      raise exception 'DAILY_LOSS_LIMIT_INCLUDES_ALL_OPEN_STOP_RISK_AND_FUNDING';
     end if;
 
     -- Keep 20% of the ORIGINAL 1,500 USDT capital free, not 20% of a shrinking balance.
