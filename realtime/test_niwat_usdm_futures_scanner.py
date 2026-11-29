@@ -34,6 +34,22 @@ class UsdmFuturesScannerTests(unittest.TestCase):
                 blessing_app._niwat_futures_mark_price("BTCUSDT")
             get.assert_not_called()
 
+    def test_paper_cycle_marks_existing_position_without_opening_when_paused(self):
+        portfolio = {"id":"test", "enabled":False}
+        position = {"id":"pos", "symbol":"BTCUSDT", "side":"long", "quantity":0.01}
+        with patch.object(blessing_app, "SUPABASE_URL", "https://example.invalid"), patch.object(blessing_app, "SUPABASE_SERVICE_ROLE_KEY", "test"), patch.object(blessing_app, "_sb_rest", side_effect=[[portfolio],[position]]), patch.object(blessing_app, "_niwat_futures_settle_position_funding", return_value=1), patch.object(blessing_app, "_niwat_futures_mark_price", return_value=60000), patch.object(blessing_app, "_sb_rpc") as rpc, patch.object(blessing_app, "_niwat_usdm_futures_scanner") as scan:
+            blessing_app._niwat_futures_paper_cycle()
+            scan.assert_not_called()
+            rpc.assert_called_once_with("blessing_futures_paper_mark", {"p_user_id":blessing_app.NIWAT_FUTURES_USER_ID,"p_position_id":"pos","p_price":60000})
+            self.assertEqual(blessing_app.NIWAT_FUTURES_STATE["positionsChecked"], 1)
+
+    def test_paper_cycle_stale_feed_never_opens_order(self):
+        with patch.object(blessing_app, "SUPABASE_URL", "https://example.invalid"), patch.object(blessing_app, "SUPABASE_SERVICE_ROLE_KEY", "test"), patch.object(blessing_app, "_sb_rest", side_effect=[[{"id":"test","enabled":True}],[]]), patch.object(blessing_app, "_niwat_usdm_futures_scanner", return_value={"status":"source_cooldown"}), patch.object(blessing_app, "_sb_rpc") as rpc:
+            blessing_app._niwat_futures_paper_cycle()
+            rpc.assert_not_called()
+            self.assertEqual(blessing_app.NIWAT_FUTURES_STATE["status"], "stale")
+            self.assertEqual(blessing_app.NIWAT_FUTURES_STATE["entriesOpened"], 0)
+
     def _fixture(self):
         now_ms = int(time.time() * 1000)
         exchange = {"symbols": [{
