@@ -8545,6 +8545,16 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                 "updatedAt": datetime.now(timezone.utc).isoformat(),
                 "error": "USD_M_FUTURES_MARKET_DATA_UNAVAILABLE"
             }
+        except Exception:
+            # Network timeouts and non-HTTP transport failures must also fail closed.
+            log.exception("NIWAT USD-M Futures scanner failed closed")
+            return {
+                "status": "source_error", "provider": "Binance USD-M Futures",
+                "market": "USD_M_PERPETUAL", "scanned": 0, "evaluated": 0,
+                "candidateCount": 0, "candleErrors": 0, "candidates": [],
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+                "error": "USD_M_FUTURES_MARKET_DATA_UNAVAILABLE"
+            }
 
 NIWAT_FUTURES_WORKER_INTERVAL = max(30, int(os.getenv("NIWAT_FUTURES_WORKER_INTERVAL", "30")))
 NIWAT_FUTURES_WORKER_THREAD = None
