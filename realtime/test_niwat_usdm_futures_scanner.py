@@ -109,6 +109,50 @@ class UsdmFuturesScannerTests(unittest.TestCase):
         )
         self.assertEqual(qty_at_reserve, 0.0)
 
+    def test_selective_pullback_v2_accepts_only_confirmed_bullish_futures_setup(self):
+        row = {
+            "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
+            "source":"Binance USD-M Futures","price":101.0,
+            "quoteVolume24h":25000000,"ema20":100.8,"ema50":100.2,
+            "m1":0.12,"m5":0.35,"m15":0.65,"m60":1.1,
+            "rsi14":55,"rvol":1.7,"spreadPct":0.06,
+            "atrStopPct":1.0,"candleAgeSeconds":12,"candleCount":65,
+            "btcMarketBias":"bullish","pullbackReclaim":True,"breakoutRetest":False
+        }
+        result=blessing_app._niwat_futures_selective_pullback_decision(row)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["strategy"],"SELECTIVE_TREND_PULLBACK_V2")
+        self.assertEqual(result["side"],"long")
+        self.assertEqual(result["liveEntryScore"],0)
+
+    def test_selective_pullback_v2_rejects_weak_market_or_bad_execution_quality(self):
+        row = {
+            "symbol":"ETHUSDT","exchangeSymbol":"ETHUSDT",
+            "source":"Binance USD-M Futures","price":101.0,
+            "quoteVolume24h":25000000,"ema20":100.8,"ema50":100.2,
+            "m1":0.12,"m5":0.35,"m15":0.65,"m60":1.1,
+            "rsi14":55,"rvol":1.7,"spreadPct":0.06,
+            "atrStopPct":1.0,"candleAgeSeconds":12,"candleCount":65,
+            "btcMarketBias":"bullish","pullbackReclaim":True,"breakoutRetest":False
+        }
+        for field,value in (("btcMarketBias","bearish"),("spreadPct",0.20),
+                            ("rsi14",72),("candleAgeSeconds",100),
+                            ("source","Binance TH Spot API")):
+            test_row=dict(row); test_row[field]=value
+            self.assertIsNone(blessing_app._niwat_futures_selective_pullback_decision(test_row),field)
+
+    def test_selective_pullback_v2_rejects_missing_confirmation(self):
+        row = {
+            "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
+            "source":"Binance USD-M Futures","price":101.0,
+            "quoteVolume24h":25000000,"ema20":100.8,"ema50":100.2,
+            "m1":0.12,"m5":0.35,"m15":0.65,"m60":1.1,
+            "rsi14":55,"rvol":1.7,"spreadPct":0.06,
+            "atrStopPct":1.0,"candleAgeSeconds":12,"candleCount":65,
+            "btcMarketBias":"bullish","pullbackReclaim":False,"breakoutRetest":False
+        }
+        self.assertIsNone(blessing_app._niwat_futures_selective_pullback_decision(row))
+
     def test_futures_fast_momentum_accepts_only_futures_feed(self):
         row = {
             "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
