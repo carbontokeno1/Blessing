@@ -8361,7 +8361,7 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
 
         # Binance returns 418 when this server IP is temporarily banned after
         # rate-limit violations. Do not keep hitting the endpoint every worker
-        # cycle; fail closed and honor a 15-minute circuit breaker.
+        # cycle; fail closed and honor the rate-limit circuit breaker.
         blocked_until = float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0)
         if now < blocked_until:
             return {
@@ -8469,17 +8469,21 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                     raise RuntimeError("BINANCE_USDM_INSUFFICIENT_CLOSED_CANDLES")
                 return parsed
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                futures = {pool.submit(fetch_candles, row): row for row in selected}
-                for future in concurrent.futures.as_completed(futures):
-                    row = futures[future]
-                    try:
-                        bars = future.result()
-                        row.update(_altcoin_metrics(row, bars))
-                    except Exception as exc:
-                        candle_errors += 1
-                        row["candleError"] = type(exc).__name__
-                        row["rejectReason"] = "FUTURES_CANDLE_DATA_UNAVAILABLE"
+            # Sequential requests ensure a rate-limit response stops the entire scan.
+            for row in selected:
+                try:
+                    bars = fetch_candles(row)
+                    row.update(_altcoin_metrics(row, bars))
+                except requests.exceptions.HTTPError as exc:
+                    if getattr(exc.response, "status_code", None) in (418, 429):
+                        raise
+                    candle_errors += 1
+                    row["candleError"] = type(exc).__name__
+                    row["rejectReason"] = "FUTURES_CANDLE_DATA_UNAVAILABLE"
+                except Exception as exc:
+                    candle_errors += 1
+                    row["candleError"] = type(exc).__name__
+                    row["rejectReason"] = "FUTURES_CANDLE_DATA_UNAVAILABLE"
 
             selected.sort(key=lambda x: (
                 bool(x.get("trendAligned")), bool(x.get("pullbackReclaim")),
@@ -8511,7 +8515,7 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                 "metricsSource": "Binance USD-M Futures exchangeInfo + 24h ticker + bookTicker + closed 1m klines",
                 "coverage": "Active TRADING USDT perpetual contracts only; top volume contracts evaluated",
                 "scanConfig": {"minQuoteVolumeUSDT": NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME,
-                               "maxPairsEvaluated": NIWAT_FUTURES_SCAN_MAX_PAIRS, "workers": 12}
+                               "maxPairsEvaluated": NIWAT_FUTURES_SCAN_MAX_PAIRS, "workers": 1}
             }
             NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": payload, "blocked_until": 0})
             return payload
