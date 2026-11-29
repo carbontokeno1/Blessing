@@ -22,12 +22,12 @@ update public.blessing_futures_paper_funding_ledger l
  where p.id=l.position_id and (l.quantity is null or l.side is null);
 alter table public.blessing_futures_paper_funding_ledger alter column quantity set not null;
 alter table public.blessing_futures_paper_funding_ledger alter column side set not null;
-do $ begin
+do $$ begin
  if not exists (select 1 from pg_constraint where conname='blessing_futures_funding_side_check') then
   alter table public.blessing_futures_paper_funding_ledger
    add constraint blessing_futures_funding_side_check check(side in ('long','short'));
  end if;
-end $;
+end $$;
 create index if not exists blessing_futures_funding_user_time
  on public.blessing_futures_paper_funding_ledger(user_id,funding_timestamp desc);
 alter table public.blessing_futures_paper_funding_ledger enable row level security;
