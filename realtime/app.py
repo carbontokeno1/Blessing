@@ -8602,8 +8602,19 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                 "scanConfig": {"minQuoteVolumeUSDT": NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME,
                                "maxPairsEvaluated": NIWAT_FUTURES_SCAN_MAX_PAIRS, "workers": 1}
             }
-            NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": payload, "blocked_until": 0})
-            return payload
+            with NIWAT_FUTURES_HTTP_LOCK:
+                blocked_until = float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0)
+                if time.time() < blocked_until:
+                    return {
+                        "status": "source_cooldown", "provider": "Binance USD-M Futures",
+                        "market": "USD_M_PERPETUAL", "scanned": 0, "evaluated": 0,
+                        "candidateCount": 0, "candleErrors": 0, "candidates": [],
+                        "updatedAt": datetime.now(timezone.utc).isoformat(),
+                        "retryAfterSeconds": max(1, int(blocked_until - time.time())),
+                        "error": "BINANCE_USDM_IP_COOLDOWN"
+                    }
+                NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": payload, "blocked_until": 0})
+                return payload
         except requests.exceptions.HTTPError as exc:
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
             if status_code in (418, 429):
