@@ -9,6 +9,31 @@ class UsdmFuturesScannerTests(unittest.TestCase):
     def setUp(self):
         blessing_app.NIWAT_FUTURES_SCAN_CACHE.update({"at": 0.0, "payload": None, "blocked_until": 0.0})
 
+    def test_mark_rate_limit_blocks_funding_and_scanner(self):
+        response = Mock(status_code=418, headers={"Retry-After": "7200"})
+        error = blessing_app.requests.exceptions.HTTPError("banned", response=response)
+        with patch.object(blessing_app, "NIWAT_FUTURES_MARK_STREAM_ENABLED", False), patch.object(blessing_app.requests, "get", side_effect=error) as get:
+            with self.assertRaises(blessing_app.requests.exceptions.HTTPError):
+                blessing_app._niwat_futures_mark_price("BTCUSDT")
+            with self.assertRaisesRegex(RuntimeError, "BINANCE_USDM_IP_COOLDOWN"):
+                blessing_app._niwat_futures_public_get("https://fapi.binance.com/fapi/v1/fundingRate")
+            self.assertEqual(blessing_app._niwat_usdm_futures_scanner(refresh=1)["status"], "source_cooldown")
+            get.assert_called_once()
+
+    def test_stream_stale_never_falls_back_to_rest(self):
+        with patch.object(blessing_app, "NIWAT_FUTURES_MARK_STREAM_ENABLED", True), patch.object(blessing_app, "NIWAT_FUTURES_MARK_CACHE", {"BTCUSDT": (60000, time.time()-60)}), patch.object(blessing_app.requests, "get") as get:
+            with self.assertRaisesRegex(RuntimeError, "STALE_FUTURES_MARK_STREAM"):
+                blessing_app._niwat_futures_mark_price("BTCUSDT")
+            get.assert_not_called()
+
+    def test_stream_fresh_price_and_cooldown(self):
+        with patch.object(blessing_app, "NIWAT_FUTURES_MARK_STREAM_ENABLED", True), patch.object(blessing_app, "NIWAT_FUTURES_MARK_CACHE", {"BTCUSDT": (60000, time.time()-1)}), patch.object(blessing_app.requests, "get") as get:
+            self.assertEqual(blessing_app._niwat_futures_mark_price("BTCUSDT"), 60000)
+            blessing_app.NIWAT_FUTURES_SCAN_CACHE["blocked_until"] = time.time()+120
+            with self.assertRaisesRegex(RuntimeError, "STALE_FUTURES_MARK_STREAM"):
+                blessing_app._niwat_futures_mark_price("BTCUSDT")
+            get.assert_not_called()
+
     def _fixture(self):
         now_ms = int(time.time() * 1000)
         exchange = {"symbols": [{
