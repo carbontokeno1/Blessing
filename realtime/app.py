@@ -8330,10 +8330,70 @@ NIWAT_FUTURES_LAST_ENTRIES = {}
 NIWAT_FUTURES_STATE = {"status":"paper_only","lastCycleAt":None,"entriesOpened":0,"positionsChecked":0,"lastError":None,"strategyHistory":[],"lastEvaluations":[]}
 NIWAT_FUTURES_LOCK = threading.Lock()
 
+# Opt-in only after the Binance restriction is confirmed lifted.
+NIWAT_FUTURES_MARK_STREAM_ENABLED = os.getenv("NIWAT_FUTURES_MARK_STREAM_ENABLED", "false").lower() in {"1","true","yes","on"}
+NIWAT_FUTURES_MARK_CACHE = {}
+NIWAT_FUTURES_MARK_LOCK = threading.Lock()
+
+async def _niwat_futures_mark_stream():
+    delay = 5
+    while True:
+        if time.time() < float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0):
+            await asyncio.sleep(30)
+            continue
+        try:
+            async with websockets.connect("wss://fstream.binance.com/ws/!markPrice@arr@1s", ping_interval=60, ping_timeout=30, close_timeout=5, max_size=2**22) as ws:
+                while True:
+                    if time.time() < float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0):
+                        break
+                    rows = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+                    if not isinstance(rows, list):
+                        continue
+                    now = time.time()
+                    with NIWAT_FUTURES_MARK_LOCK:
+                        for row in rows:
+                            try:
+                                symbol = str(row["s"])
+                                price = float(row["p"])
+                                event = int(row["E"]) / 1000
+                                if row.get("e") == "markPriceUpdate" and symbol.endswith("USDT") and math.isfinite(price) and price > 0 and abs(now-event) <= 15:
+                                    NIWAT_FUTURES_MARK_CACHE[symbol] = (price, event)
+                            except (KeyError, TypeError, ValueError):
+                                continue
+                    delay = 5
+        except Exception:
+            log.warning("Futures mark stream disconnected; backing off")
+        finally:
+            with NIWAT_FUTURES_MARK_LOCK:
+                NIWAT_FUTURES_MARK_CACHE.clear()
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 300)
+
+@app.on_event("startup")
+async def _niwat_futures_mark_stream_startup():
+    if NIWAT_FUTURES_MARK_STREAM_ENABLED:
+        app.state.niwat_futures_mark_task = asyncio.create_task(_niwat_futures_mark_stream())
+
+@app.on_event("shutdown")
+async def _niwat_futures_mark_stream_shutdown():
+    task = getattr(app.state, "niwat_futures_mark_task", None)
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
 def _niwat_futures_mark_price(symbol: str) -> float:
     """Return Binance USD-M Futures mark price (not last-trade ticker price)."""
     if not symbol.endswith("USDT") or not symbol[:-4].isalnum():
         raise ValueError("INVALID_FUTURES_SYMBOL")
+    if NIWAT_FUTURES_MARK_STREAM_ENABLED:
+        with NIWAT_FUTURES_MARK_LOCK:
+            entry = NIWAT_FUTURES_MARK_CACHE.get(symbol)
+        if entry and 0 <= time.time() - entry[1] <= 15 and time.time() >= float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0):
+            return entry[0]
+        raise RuntimeError("STALE_FUTURES_MARK_STREAM")
     response = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex",
                             params={"symbol":symbol}, timeout=(4,8))
     response.raise_for_status()
