@@ -1,0 +1,198 @@
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import app as blessing_app
+
+
+class UsdmFuturesScannerTests(unittest.TestCase):
+    def setUp(self):
+        blessing_app.NIWAT_FUTURES_SCAN_CACHE.update({"at": 0.0, "payload": None})
+
+    def _fixture(self):
+        now_ms = int(time.time() * 1000)
+        exchange = {"symbols": [{
+            "symbol": "BTCUSDT", "status": "TRADING", "contractType": "PERPETUAL",
+            "quoteAsset": "USDT", "filters": [
+                {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                {"filterType": "MIN_NOTIONAL", "notional": "5"}
+            ]
+        }, {
+            "symbol": "ETHUSDT", "status": "BREAK", "contractType": "PERPETUAL",
+            "quoteAsset": "USDT", "filters": [
+                {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01"},
+                {"filterType": "PRICE_FILTER", "tickSize": "0.01"}
+            ]
+        }]}
+        ticker = [{
+            "symbol": "BTCUSDT", "lastPrice": "60000", "openPrice": "59000",
+            "quoteVolume": "25000000", "closeTime": now_ms
+        }, {
+            "symbol": "ETHUSDT", "lastPrice": "3000", "openPrice": "2900",
+            "quoteVolume": "50000000", "closeTime": now_ms
+        }]
+        books = [{"symbol": "BTCUSDT", "bidPrice": "59999", "askPrice": "60001"}]
+        bars = []
+        for i in range(65):
+            close = 59000 + i * 15
+            bars.append([
+                now_ms - (65 - i) * 60_000, str(close - 5), str(close + 10),
+                str(close - 10), str(close), "10",
+                now_ms - (65 - i) * 60_000 + 59_000, "100000"
+            ])
+        return exchange, ticker, books, bars
+
+    def test_scans_only_active_usdt_perpetuals_from_usdm_endpoints(self):
+        exchange, ticker, books, bars = self._fixture()
+        class FakeResponse:
+            def __init__(self, payload):
+                self.payload = payload
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return self.payload
+        def fake_get(url, params=None, headers=None, timeout=None):
+            if url.endswith("/exchangeInfo"):
+                return FakeResponse(exchange)
+            if url.endswith("/ticker/24hr"):
+                return FakeResponse(ticker)
+            if url.endswith("/ticker/bookTicker"):
+                return FakeResponse(books)
+            if url.endswith("/klines"):
+                return FakeResponse(bars)
+            raise AssertionError("Unexpected endpoint: " + url)
+        with patch.object(blessing_app.requests, "get", side_effect=fake_get):
+            result = blessing_app._niwat_usdm_futures_scanner(refresh=1)
+        self.assertEqual(result["provider"], "Binance USD-M Futures")
+        self.assertEqual(result["market"], "USD_M_PERPETUAL")
+        self.assertEqual([x["symbol"] for x in result["candidates"]], ["BTCUSDT"])
+        self.assertEqual(result["candidates"][0]["source"], "Binance USD-M Futures")
+        self.assertEqual(result["candidates"][0]["quantityStep"], 0.001)
+        self.assertGreater(result["evaluated"], 0)
+
+    def test_api_failure_fails_closed_without_candidates(self):
+        def failed_get(*args, **kwargs):
+            raise TimeoutError("simulated timeout")
+        with patch.object(blessing_app.requests, "get", side_effect=failed_get):
+            result = blessing_app._niwat_usdm_futures_scanner(refresh=1)
+        self.assertEqual(result["status"], "source_error")
+        self.assertEqual(result["provider"], "Binance USD-M Futures")
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["evaluated"], 0)
+
+
+
+    def test_position_sizing_keeps_300_usdt_reserve_and_respects_step(self):
+        qty = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=1500, initial_capital=1500,
+            quantity_step=0.25, min_quantity=0.25, min_notional=5
+        )
+        self.assertGreater(qty, 0)
+        self.assertAlmostEqual(qty / 0.25, round(qty / 0.25))
+        self.assertLessEqual(qty * 100 * 1.0005, 1200.000001)
+        self.assertLessEqual((100 - 99) * qty, 7.5)
+
+    def test_position_sizing_never_spends_the_initial_reserve(self):
+        qty = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=500, initial_capital=1500,
+            quantity_step=0.01, min_quantity=0.01, min_notional=5
+        )
+        self.assertGreater(qty, 0)
+        self.assertLessEqual(qty * 100 * 1.0005, 200.000001)
+        qty_at_reserve = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=300, initial_capital=1500,
+            quantity_step=0.01, min_quantity=0.01, min_notional=5
+        )
+        self.assertEqual(qty_at_reserve, 0.0)
+
+    def test_selective_pullback_v2_accepts_only_confirmed_bullish_futures_setup(self):
+        row = {
+            "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
+            "source":"Binance USD-M Futures","price":101.0,
+            "quoteVolume24h":25000000,"ema20":100.8,"ema50":100.2,
+            "m1":0.12,"m5":0.70,"m15":1.20,"m60":1.1,
+            "rsi14":55,"rvol":1.7,"spreadPct":0.06,
+            "atrStopPct":1.0,"candleAgeSeconds":12,"candleCount":65,
+            "btcMarketBias":"bullish","pullbackReclaim":True,"breakoutRetest":False
+        }
+        result=blessing_app._niwat_futures_selective_pullback_decision(row)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["strategy"],"SELECTIVE_TREND_PULLBACK_V2")
+        self.assertEqual(result["side"],"long")
+        self.assertEqual(result["liveEntryScore"],0)
+
+    def test_selective_pullback_v2_rejects_weak_market_or_bad_execution_quality(self):
+        row = {
+            "symbol":"ETHUSDT","exchangeSymbol":"ETHUSDT",
+            "source":"Binance USD-M Futures","price":101.0,
+            "quoteVolume24h":25000000,"ema20":100.8,"ema50":100.2,
+            "m1":0.12,"m5":0.35,"m15":0.65,"m60":1.1,
+            "rsi14":55,"rvol":1.7,"spreadPct":0.06,
+            "atrStopPct":1.0,"candleAgeSeconds":12,"candleCount":65,
+            "btcMarketBias":"bullish","pullbackReclaim":True,"breakoutRetest":False
+        }
+        for field,value in (("btcMarketBias","bearish"),("spreadPct",0.20),
+                            ("rsi14",72),("candleAgeSeconds",100),
+                            ("source","Binance TH Spot API")):
+            test_row=dict(row); test_row[field]=value
+            self.assertIsNone(blessing_app._niwat_futures_selective_pullback_decision(test_row),field)
+
+    def test_selective_pullback_v2_rejects_missing_confirmation(self):
+        row = {
+            "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
+            "source":"Binance USD-M Futures","price":101.0,
+            "quoteVolume24h":25000000,"ema20":100.8,"ema50":100.2,
+            "m1":0.12,"m5":0.35,"m15":0.65,"m60":1.1,
+            "rsi14":55,"rvol":1.7,"spreadPct":0.06,
+            "atrStopPct":1.0,"candleAgeSeconds":12,"candleCount":65,
+            "btcMarketBias":"bullish","pullbackReclaim":False,"breakoutRetest":False
+        }
+        self.assertIsNone(blessing_app._niwat_futures_selective_pullback_decision(row))
+
+    def test_futures_fast_momentum_accepts_only_futures_feed(self):
+        row = {
+            "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
+            "source":"Binance USD-M Futures","price":60000,
+            "quoteVolume24h":25000000,"fastEntry":True,"breakout":True,
+            "m1":0.12,"m5":0.8,"rvol":2.4,"spreadPct":0.03,
+            "atrStopPct":1.1,"candleAgeSeconds":12,"score":85,
+            "btcMarketBias":"bullish"
+        }
+        result=blessing_app._niwat_usdm_fast_momentum_decision(row)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["strategy"],"FAST_MOMENTUM")
+        self.assertEqual(result["side"],"long")
+        row["source"]="Binance TH Spot API"
+        self.assertIsNone(blessing_app._niwat_usdm_fast_momentum_decision(row))
+
+    def test_futures_fast_momentum_rejects_stale_or_bearish_inputs(self):
+        row = {
+            "symbol":"ETHUSDT","exchangeSymbol":"ETHUSDT",
+            "source":"Binance USD-M Futures","price":3000,
+            "quoteVolume24h":20000000,"fastEntry":True,"breakout":True,
+            "m1":0.2,"m5":0.9,"rvol":2.1,"spreadPct":0.04,
+            "atrStopPct":1.0,"candleAgeSeconds":120,"score":90,
+            "btcMarketBias":"bullish"
+        }
+        self.assertIsNone(blessing_app._niwat_usdm_fast_momentum_decision(row))
+        row["candleAgeSeconds"]=10
+        row["btcMarketBias"]="bearish"
+        self.assertIsNone(blessing_app._niwat_usdm_fast_momentum_decision(row))
+
+    def test_position_sizing_includes_entry_and_stop_exit_fees_in_risk_budget(self):
+        qty = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=1500, initial_capital=1500,
+            quantity_step=0.01, min_quantity=0.01, min_notional=5
+        )
+        planned_loss = ((100 - 99) + (100 + 99) * 0.0005) * qty
+        self.assertGreater(qty, 0)
+        self.assertLessEqual(planned_loss, 7.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

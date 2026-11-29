@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -8322,3 +8322,689 @@ def th_stock_market_health():
             "configured": bool(SET_MARKET_DATA_API_KEY),
             "readOnly": True,
         }
+
+
+# NIWAT isolated Binance USD-M Futures Paper engine. This never calls broker order APIs.
+NIWAT_FUTURES_USER_ID = "62835b65-13eb-4d99-9647-c4b22bd61ef3"
+NIWAT_FUTURES_LAST_ENTRIES = {}
+NIWAT_FUTURES_STATE = {"status":"paper_only","lastCycleAt":None,"entriesOpened":0,"positionsChecked":0,"lastError":None,"strategyHistory":[],"lastEvaluations":[]}
+NIWAT_FUTURES_LOCK = threading.Lock()
+
+def _niwat_futures_mark_price(symbol: str) -> float:
+    """Return Binance USD-M Futures mark price (not last-trade ticker price)."""
+    if not symbol.endswith("USDT") or not symbol[:-4].isalnum():
+        raise ValueError("INVALID_FUTURES_SYMBOL")
+    response = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex",
+                            params={"symbol":symbol}, timeout=(4,8))
+    response.raise_for_status()
+    payload = response.json()
+    price = float(payload.get("markPrice") or 0)
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("INVALID_FUTURES_MARK_PRICE")
+    return price
+
+
+NIWAT_FUTURES_SCAN_LOCK = threading.Lock()
+NIWAT_FUTURES_SCAN_CACHE = {"at": 0.0, "payload": None}
+NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME = 10_000_000.0
+NIWAT_FUTURES_SCAN_MAX_PAIRS = 120
+
+def _niwat_usdm_futures_scanner(refresh: int = 0):
+    """Discover and score active Binance USD-M USDT perpetuals only; never use Spot data."""
+    now = time.time()
+    with NIWAT_FUTURES_SCAN_LOCK:
+        cached = NIWAT_FUTURES_SCAN_CACHE.get("payload")
+        if cached and now - float(NIWAT_FUTURES_SCAN_CACHE.get("at") or 0) < 20 and not refresh:
+            result = dict(cached)
+            result["cacheAgeSeconds"] = round(now - float(NIWAT_FUTURES_SCAN_CACHE["at"]), 1)
+            return result
+
+        base = "https://fapi.binance.com"
+        def get_json(path, params=None):
+            # Avoid sharing mutable Session state across candle worker threads.
+            response = requests.get(base + path, params=params, headers={"User-Agent": "BLESSING-Paper/1.0"}, timeout=(4, 10))
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get("code") not in (None, 0):
+                raise RuntimeError("BINANCE_USDM_API_ERROR:" + str(payload.get("code")))
+            return payload
+
+        try:
+            exchange_info = get_json("/fapi/v1/exchangeInfo")
+            ticker_rows = get_json("/fapi/v1/ticker/24hr")
+            book_rows = get_json("/fapi/v1/ticker/bookTicker")
+            if not isinstance(exchange_info, dict) or not isinstance(ticker_rows, list) or not isinstance(book_rows, list):
+                raise RuntimeError("BINANCE_USDM_INVALID_MARKET_RESPONSE")
+
+            contracts = {}
+            for contract in exchange_info.get("symbols", []):
+                symbol = str(contract.get("symbol") or "").upper()
+                if (contract.get("status") != "TRADING" or contract.get("contractType") != "PERPETUAL"
+                        or contract.get("quoteAsset") != "USDT" or not symbol.endswith("USDT")
+                        or not symbol[:-4].isalnum()):
+                    continue
+                filters = {str(x.get("filterType")): x for x in contract.get("filters", [])}
+                lot = filters.get("LOT_SIZE") or {}
+                price_filter = filters.get("PRICE_FILTER") or {}
+                min_notional = filters.get("MIN_NOTIONAL") or filters.get("NOTIONAL") or {}
+                step = float(lot.get("stepSize") or 0)
+                min_qty = float(lot.get("minQty") or 0)
+                tick = float(price_filter.get("tickSize") or 0)
+                min_notional_value = float(min_notional.get("notional") or min_notional.get("minNotional") or 5)
+                if step <= 0 or min_qty <= 0 or tick <= 0:
+                    continue
+                contracts[symbol] = {
+                    "quantityStep": step, "minQuantity": min_qty,
+                    "priceTick": tick, "minNotional": max(5.0, min_notional_value)
+                }
+
+            books = {str(x.get("symbol") or "").upper(): x for x in book_rows if isinstance(x, dict)}
+            eligible = []
+            for item in ticker_rows:
+                if not isinstance(item, dict):
+                    continue
+                symbol = str(item.get("symbol") or "").upper()
+                contract = contracts.get(symbol)
+                if not contract:
+                    continue
+                price = float(item.get("lastPrice") or 0)
+                open_price = float(item.get("openPrice") or 0)
+                quote_volume = float(item.get("quoteVolume") or 0)
+                book = books.get(symbol) or {}
+                bid = float(book.get("bidPrice") or 0)
+                ask = float(book.get("askPrice") or 0)
+                if (price <= 0 or open_price <= 0 or quote_volume < NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME
+                        or bid <= 0 or ask < bid):
+                    continue
+                spread = (ask - bid) / price * 100
+                if not math.isfinite(spread) or spread <= 0 or spread > 0.50:
+                    continue
+                eligible.append({
+                    "symbol": symbol, "exchangeSymbol": symbol, "source": "Binance USD-M Futures",
+                    "price": price, "lastPrice": price, "openPrice": open_price,
+                    "change24h": (price / open_price - 1) * 100,
+                    "quoteVolume24h": quote_volume, "quoteVolume": quote_volume,
+                    "bidPrice": bid, "askPrice": ask, "spreadPct": spread,
+                    "marketTimestamp": int(item.get("closeTime") or 0),
+                    **contract
+                })
+
+            eligible.sort(key=lambda x: x["quoteVolume24h"], reverse=True)
+            selected = eligible[:NIWAT_FUTURES_SCAN_MAX_PAIRS]
+            candle_errors = 0
+            def fetch_candles(row):
+                bars = get_json("/fapi/v1/klines", {
+                    "symbol": row["symbol"], "interval": "1m", "limit": 65
+                })
+                if not isinstance(bars, list):
+                    raise RuntimeError("BINANCE_USDM_INVALID_KLINES")
+                now_ms = int(time.time() * 1000)
+                parsed = []
+                for bar in bars:
+                    if not isinstance(bar, list) or len(bar) < 8:
+                        continue
+                    close_time = int(bar[6])
+                    if close_time >= now_ms:
+                        continue
+                    parsed.append({
+                        "openTime": int(bar[0]), "open": float(bar[1]), "high": float(bar[2]),
+                        "low": float(bar[3]), "close": float(bar[4]), "volume": float(bar[5]),
+                        "closeTime": close_time, "quoteVolume": float(bar[7])
+                    })
+                if len(parsed) < 61:
+                    raise RuntimeError("BINANCE_USDM_INSUFFICIENT_CLOSED_CANDLES")
+                return parsed
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                futures = {pool.submit(fetch_candles, row): row for row in selected}
+                for future in concurrent.futures.as_completed(futures):
+                    row = futures[future]
+                    try:
+                        bars = future.result()
+                        row.update(_altcoin_metrics(row, bars))
+                    except Exception as exc:
+                        candle_errors += 1
+                        row["candleError"] = type(exc).__name__
+                        row["rejectReason"] = "FUTURES_CANDLE_DATA_UNAVAILABLE"
+
+            selected.sort(key=lambda x: (
+                bool(x.get("trendAligned")), bool(x.get("pullbackReclaim")),
+                bool(x.get("breakoutRetest")), float(x.get("rvol") or 0),
+                float(x.get("quoteVolume24h") or 0)
+            ), reverse=True)
+            btc = next((x for x in selected if x.get("symbol") == "BTCUSDT"), {})
+            btc_m15 = float(btc.get("m15") or 0)
+            btc_m60 = float(btc.get("m60") or 0)
+            if btc.get("trendDownAligned") is True and btc_m15 < -0.08 and btc_m60 < 0:
+                btc_bias = "bearish"
+            elif btc.get("trendAligned") is True and btc_m15 > 0.08 and btc_m60 > 0:
+                btc_bias = "bullish"
+            else:
+                btc_bias = "neutral"
+            for row in selected:
+                row["btcMarketBias"] = btc_bias
+                if not row.get("candleError"):
+                    row["rejectReason"] = None if row.get("candleAgeSeconds", 999999) <= 90 else "STALE_FUTURES_CANDLES"
+
+            evaluated = sum(1 for x in selected if not x.get("candleError"))
+            payload = {
+                "status": "ok" if evaluated and len(selected) else "empty",
+                "provider": "Binance USD-M Futures", "exchange": "Binance USD-M Futures",
+                "market": "USD_M_PERPETUAL", "scanned": len(eligible), "evaluated": evaluated,
+                "candidateCount": len(selected), "candleErrors": candle_errors,
+                "btcMarketBias": btc_bias, "candidates": selected,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+                "metricsSource": "Binance USD-M Futures exchangeInfo + 24h ticker + bookTicker + closed 1m klines",
+                "coverage": "Active TRADING USDT perpetual contracts only; top volume contracts evaluated",
+                "scanConfig": {"minQuoteVolumeUSDT": NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME,
+                               "maxPairsEvaluated": NIWAT_FUTURES_SCAN_MAX_PAIRS, "workers": 12}
+            }
+            NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": payload})
+            return payload
+        except Exception:
+            log.exception("NIWAT USD-M Futures scanner failed closed")
+            return {
+                "status": "source_error", "provider": "Binance USD-M Futures",
+                "market": "USD_M_PERPETUAL", "scanned": 0, "evaluated": 0,
+                "candidateCount": 0, "candleErrors": 0, "candidates": [],
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+                "error": "USD_M_FUTURES_MARKET_DATA_UNAVAILABLE"
+            }
+
+NIWAT_FUTURES_WORKER_INTERVAL = max(30, int(os.getenv("NIWAT_FUTURES_WORKER_INTERVAL", "30")))
+NIWAT_FUTURES_WORKER_THREAD = None
+
+def _niwat_futures_worker_loop():
+    while True:
+        try:
+            with _distributed_worker_lease("niwat-futures-paper-monitor", 120) as leader:
+                if leader:
+                    _niwat_futures_paper_cycle()
+                else:
+                    NIWAT_FUTURES_STATE.update({
+                        "status":"standby",
+                        "lastError":"WORKER_LEASE_HELD_BY_ANOTHER_INSTANCE"
+                    })
+        except Exception as exc:
+            NIWAT_FUTURES_STATE.update({
+                "status":"error","lastError":type(exc).__name__,
+                "lastCycleAt":datetime.now(timezone.utc).isoformat()
+            })
+            log.exception("NIWAT Futures Paper worker loop failed")
+        time.sleep(NIWAT_FUTURES_WORKER_INTERVAL)
+
+
+@app.on_event("startup")
+async def niwat_futures_paper_worker_startup():
+    global NIWAT_FUTURES_WORKER_THREAD
+    if os.getenv("NIWAT_FUTURES_PAPER_WORKER_ENABLED", "false").strip().lower() not in {"1","true","yes","on"}:
+        NIWAT_FUTURES_STATE.update({"status":"paused","lastError":"FUTURES_PAPER_WORKER_DISABLED"})
+        return
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        NIWAT_FUTURES_STATE.update({"status":"waiting_config","lastError":"SUPABASE_CONFIG_MISSING"})
+        return
+    if NIWAT_FUTURES_WORKER_THREAD and NIWAT_FUTURES_WORKER_THREAD.is_alive():
+        return
+    NIWAT_FUTURES_WORKER_THREAD = threading.Thread(
+        target=_niwat_futures_worker_loop,name="niwat-futures-paper",daemon=True
+    )
+    NIWAT_FUTURES_WORKER_THREAD.start()
+
+
+def _niwat_futures_settle_position_funding(position: dict) -> int:
+    """Idempotently settle Binance USD-M funding events already published for an open paper position."""
+    position_id=str(position.get("id") or "")
+    symbol=str(position.get("symbol") or "").upper()
+    if not position_id or not symbol.endswith("USDT"):
+        raise ValueError("INVALID_FUNDING_POSITION")
+    prior=_sb_rest("blessing_futures_paper_funding_ledger",{
+        "select":"funding_timestamp","position_id":"eq."+position_id,
+        "order":"funding_timestamp.desc","limit":"1"
+    }) or []
+    if prior:
+        cursor=datetime.fromisoformat(str(prior[0]["funding_timestamp"]).replace("Z","+00:00"))
+        start_ms=int(cursor.timestamp()*1000)+1
+    else:
+        opened=datetime.fromisoformat(str(position.get("opened_at")).replace("Z","+00:00"))
+        start_ms=int(opened.timestamp()*1000)
+    now_ms=int(time.time()*1000)
+    if start_ms>now_ms:
+        return 0
+    response=requests.get("https://fapi.binance.com/fapi/v1/fundingRate",
+                         params={"symbol":symbol,"startTime":start_ms,"endTime":now_ms,"limit":100},
+                         timeout=(4,10))
+    response.raise_for_status()
+    rows=response.json()
+    if not isinstance(rows,list):
+        raise RuntimeError("INVALID_BINANCE_FUNDING_RESPONSE")
+    settled=0
+    for item in rows:
+        try:
+            funding_ms=int(item.get("fundingTime") or 0)
+            rate=float(item.get("fundingRate"))
+            mark=float(item.get("markPrice") or 0)
+        except (TypeError,ValueError):
+            raise RuntimeError("INVALID_BINANCE_FUNDING_RECORD")
+        if funding_ms<start_ms or funding_ms>now_ms:
+            continue
+        if not math.isfinite(rate) or abs(rate)>0.05 or not math.isfinite(mark) or mark<=0:
+            raise RuntimeError("INVALID_BINANCE_FUNDING_MARK_OR_RATE")
+        result=_sb_rpc("blessing_futures_paper_settle_funding",{
+            "p_user_id":NIWAT_FUTURES_USER_ID,
+            "p_position_id":position_id,
+            "p_funding_timestamp":datetime.fromtimestamp(funding_ms/1000,tz=timezone.utc).isoformat(),
+            "p_funding_rate":rate,
+            "p_mark_price":mark
+        })
+        if isinstance(result,dict) and result.get("ok") and not result.get("duplicate"):
+            settled+=1
+    return settled
+
+
+def _niwat_usdm_fast_momentum_decision(row: dict):
+    """Futures-native FAST momentum gate; never consumes Spot scanner data."""
+    try:
+        price=Decimal(str(row.get("price") or row.get("lastPrice") or "0"))
+        m1=Decimal(str(row.get("m1") if row.get("m1") is not None else "-999"))
+        m5=Decimal(str(row.get("m5") if row.get("m5") is not None else "-999"))
+        rvol=Decimal(str(row.get("rvol") if row.get("rvol") is not None else "0"))
+        spread=Decimal(str(row.get("spreadPct") if row.get("spreadPct") is not None else "999"))
+        stop=Decimal(str(row.get("atrStopPct") if row.get("atrStopPct") is not None else "0"))
+        candle_age=Decimal(str(row.get("candleAgeSeconds") if row.get("candleAgeSeconds") is not None else "999999"))
+        score=int(row.get("score") or 0)
+        quote_volume=Decimal(str(row.get("quoteVolume24h") or "0"))
+    except Exception:
+        return None
+    symbol=str(row.get("symbol") or "").upper()
+    if (price<=0 or not symbol.endswith("USDT")
+            or str(row.get("exchangeSymbol") or "").upper()!=symbol
+            or str(row.get("source") or "")!="Binance USD-M Futures"):
+        return None
+    if quote_volume<Decimal(str(NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME)):
+        return None
+    if row.get("fastEntry") is not True or row.get("breakout") is not True:
+        return None
+    if not (m1>0 and m5>0 and rvol>=Decimal("2")):
+        return None
+    if not (Decimal("0")<spread<=Decimal("0.50")):
+        return None
+    if not (Decimal("0.8")<=stop<=Decimal("2.0")) or candle_age>Decimal("90"):
+        return None
+    if str(row.get("btcMarketBias") or "neutral").lower()=="bearish":
+        return None
+    return {"decision":"PAPER_CANDIDATE","side":"long",
+            "opportunityScore":max(60,min(100,score)),
+            "liveEntryScore":0,"liveEntryModel":"PAPER_ONLY_USDM_FAST_MOMENTUM",
+            "strategy":"FAST_MOMENTUM","strategySetup":"VOLUME_BREAKOUT",
+            "marketRegime":"FAST_MOMENTUM","netEdgeProxyPct":None,
+            "estimatedRoundTripCostPct":None,"fastMomentumPct":float(m5),
+            "relativeVolume":float(rvol),"breakoutConfirmed":True}
+
+
+def _niwat_futures_selective_pullback_decision(row: dict):
+    """Selective 1m/5m/15m trend-pullback strategy for USD-M Paper only."""
+    try:
+        price=Decimal(str(row.get("price") or 0))
+        ema20=Decimal(str(row.get("ema20") or 0))
+        ema50=Decimal(str(row.get("ema50") or 0))
+        m1=Decimal(str(row.get("m1") if row.get("m1") is not None else "-999"))
+        m5=Decimal(str(row.get("m5") if row.get("m5") is not None else "-999"))
+        m15=Decimal(str(row.get("m15") if row.get("m15") is not None else "-999"))
+        m60=Decimal(str(row.get("m60") if row.get("m60") is not None else "-999"))
+        rsi=Decimal(str(row.get("rsi14") if row.get("rsi14") is not None else "0"))
+        rvol=Decimal(str(row.get("rvol") or 0))
+        spread=Decimal(str(row.get("spreadPct") or 999))
+        stop=Decimal(str(row.get("atrStopPct") or 0))
+        age=Decimal(str(row.get("candleAgeSeconds") if row.get("candleAgeSeconds") is not None else 999999))
+        volume=Decimal(str(row.get("quoteVolume24h") or 0))
+    except Exception:
+        return None
+    symbol=str(row.get("symbol") or "").upper()
+    if (price<=0 or not symbol.endswith("USDT") or row.get("source")!="Binance USD-M Futures"
+            or str(row.get("exchangeSymbol") or "").upper()!=symbol):
+        return None
+    if volume<Decimal(str(NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME)):
+        return None
+    if not (Decimal("0")<spread<=Decimal("0.12") and Decimal("0.8")<=stop<=Decimal("1.5")):
+        return None
+    if age<0 or age>Decimal("75") or int(row.get("candleCount") or 0)<61:
+        return None
+    if str(row.get("btcMarketBias") or "neutral").lower()!="bullish":
+        return None
+    if not (ema20>ema50>0 and price>=ema20 and m60>0):
+        return None
+    # Avoid late entries: require positive but controlled 5m/15m continuation.
+    if not (Decimal("0.08")<=m5<=Decimal("1.20") and Decimal("0.15")<=m15<=Decimal("2.50")):
+        return None
+    if not (Decimal("0")<=m1<=Decimal("0.45")):
+        return None
+    if not (Decimal("48")<=rsi<=Decimal("62") and Decimal("1.10")<=rvol<=Decimal("2.80")):
+        return None
+    if not (row.get("pullbackReclaim") is True or row.get("breakoutRetest") is True):
+        return None
+    # Require expected directional movement to exceed conservative round-trip friction.
+    expected_move=max(Decimal("0"),m5)*Decimal("0.55")+max(Decimal("0"),m15)*Decimal("0.30")
+    estimated_cost=Decimal("0.30")+spread
+    if expected_move<estimated_cost*Decimal("1.75"):
+        return None
+    score=(
+        (25 if ema20>ema50 and price>=ema20 else 0)
+        +(20 if m5>=Decimal("0.15") and m15>=Decimal("0.25") else 12)
+        +(20 if row.get("pullbackReclaim") is True else 15)
+        +(15 if Decimal("1.25")<=rvol<=Decimal("2.50") else 10)
+        +(10 if spread<=Decimal("0.08") else 5)
+        +(10 if stop<=Decimal("1.20") else 5)
+    )
+    if score<75:
+        return None
+    return {
+        "decision":"PAPER_CANDIDATE","side":"long","opportunityScore":score,
+        "strategy":"SELECTIVE_TREND_PULLBACK_V2","strategySetup":"EMA20_RECLAIM_OR_BREAKOUT_RETEST",
+        "marketRegime":"BULLISH_TREND","liveEntryScore":0,
+        "liveEntryModel":"PAPER_ONLY_USDM_SELECTIVE_PULLBACK_V2",
+        "netEdgeProxyPct":float(expected_move-estimated_cost),
+        "estimatedRoundTripCostPct":float(estimated_cost),
+        "riskRewardTarget":2.0
+    }
+
+
+def _niwat_futures_size_quantity(price, stop_price, risk_budget, available_margin,
+                                  initial_capital, quantity_step, min_quantity, min_notional):
+    """Size a 1x isolated Paper position while preserving 20% of initial capital."""
+    try:
+        price_d = Decimal(str(price)); stop_d = Decimal(str(stop_price))
+        risk_d = Decimal(str(risk_budget)); available_d = Decimal(str(available_margin))
+        initial_d = Decimal(str(initial_capital)); step_d = Decimal(str(quantity_step))
+        min_qty_d = Decimal(str(min_quantity)); min_notional_d = Decimal(str(min_notional))
+        values = (price_d, stop_d, risk_d, available_d, initial_d, step_d, min_qty_d, min_notional_d)
+        if (not all(x.is_finite() for x in values) or price_d <= stop_d or stop_d <= 0 or risk_d <= 0 or step_d <= 0):
+            return 0.0
+        reserve = initial_d * Decimal("0.20")
+        spendable = max(Decimal("0"), available_d - reserve)
+        risk_per_unit = (price_d - stop_d) + (price_d + stop_d) * Decimal("0.0005")
+        qty_by_risk = risk_d * Decimal("0.995") / risk_per_unit
+        qty_by_margin = spendable / (price_d * Decimal("1.0005"))
+        raw_qty = min(qty_by_risk, qty_by_margin)
+        qty = (raw_qty / step_d).to_integral_value(rounding=ROUND_DOWN) * step_d
+        if qty < min_qty_d or qty * price_d < min_notional_d or ((price_d - stop_d) + (price_d + stop_d) * Decimal("0.0005")) * qty > risk_d:
+            return 0.0
+        return float(qty)
+    except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _niwat_futures_paper_cycle():
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return
+    if not NIWAT_FUTURES_LOCK.acquire(blocking=False):
+        return
+    try:
+        portfolios = _sb_rest("blessing_futures_paper_portfolios", {
+            "select":"id,user_id,enabled,initial_capital,wallet_balance,available_margin,realized_pnl,fees_paid,leverage,risk_per_trade_pct,max_daily_loss_pct,max_open_positions",
+            "user_id":"eq."+NIWAT_FUTURES_USER_ID,"mode":"eq.paper","limit":"1"
+        }) or []
+        if not portfolios:
+            NIWAT_FUTURES_STATE.update({"status":"not_initialized","lastCycleAt":datetime.now(timezone.utc).isoformat()})
+            return
+        portfolio=portfolios[0]
+        pid=str(portfolio["id"])
+        open_rows=_sb_rest("blessing_futures_paper_positions", {
+            "select":"id,symbol,side,quantity,opened_at","portfolio_id":"eq."+pid,
+            "status":"eq.open","limit":"20"
+        }) or []
+        checked=0
+        funding_ready=True
+        funding_settled=0
+        for pos in open_rows:
+            try:
+                funding_settled+=_niwat_futures_settle_position_funding(pos)
+            except Exception as exc:
+                funding_ready=False
+                NIWAT_FUTURES_STATE["fundingError"]=type(exc).__name__
+                log.error("NIWAT Futures funding settlement unavailable %s (%s)",pos.get("symbol"),type(exc).__name__)
+            try:
+                price=_niwat_futures_mark_price(pos["symbol"])
+                _sb_rpc("blessing_futures_paper_mark", {
+                    "p_user_id":NIWAT_FUTURES_USER_ID,"p_position_id":str(pos["id"]),"p_price":price
+                })
+                checked+=1
+            except Exception as exc:
+                log.warning("NIWAT Futures Paper mark unavailable %s (%s)",pos.get("symbol"),type(exc).__name__)
+        if funding_ready:
+            NIWAT_FUTURES_STATE["fundingError"]=None
+        NIWAT_FUTURES_STATE["fundingSettlementsLastCycle"]=funding_settled
+        entries=0
+        scan=_niwat_usdm_futures_scanner(0)
+        try:
+            age=(datetime.now(timezone.utc)-datetime.fromisoformat(str(scan.get("updatedAt")).replace("Z","+00:00"))).total_seconds()
+        except Exception:
+            age=999999
+        fresh=bool(scan.get("status")=="ok" and scan.get("provider")=="Binance USD-M Futures"
+                    and scan.get("market")=="USD_M_PERPETUAL" and 0<=age<=90
+                    and int(scan.get("evaluated") or 0)>0)
+        NIWAT_FUTURES_STATE["entryBlockReason"]=None if fresh else "USD_M_FUTURES_SIGNAL_FEED_STALE_OR_UNAVAILABLE"
+        NIWAT_FUTURES_STATE["spotScannerFreshForDisplayOnly"]=False
+        if portfolio.get("enabled") and fresh and funding_ready:
+            rows=scan.get("candidates") or []
+            ranked=[]
+            evaluations=[]
+            strategy_counts={"SELECTIVE_TREND_PULLBACK_V2":0}
+            for row in rows:
+                symbol=str(row.get("symbol") or "").upper()
+                # Reject stale or incomplete Futures candles before any strategy can qualify.
+                try:
+                    candle_age=float(row.get("candleAgeSeconds"))
+                except (TypeError, ValueError):
+                    candle_age=999999
+                if (row.get("source")!="Binance USD-M Futures"
+                        or row.get("rejectReason") is not None
+                        or not math.isfinite(candle_age) or candle_age<0 or candle_age>90
+                        or int(row.get("candleCount") or 0)<61):
+                    evaluations.append({
+                        "symbol":symbol,"decision":"SKIP","strategy":None,"side":None,
+                        "reason":"STALE_OR_INCOMPLETE_USDM_FUTURES_DATA",
+                        "opportunityScore":0,"evaluatedAt":datetime.now(timezone.utc).isoformat()
+                    })
+                    continue
+                # New strategy replaces the previous adaptive/momentum mix.
+                # No fallback to the old entry rules if the new setup does not qualify.
+                decision=_niwat_futures_selective_pullback_decision(row)
+                if decision:
+                    strategy=str(decision.get("strategy") or "UNKNOWN")
+                    strategy_counts[strategy]=strategy_counts.get(strategy,0)+1
+                    ranked.append((row,decision))
+                evaluations.append({
+                    "symbol":symbol,
+                    "decision":"PAPER_CANDIDATE" if decision else "SKIP",
+                    "strategy":decision.get("strategy") if decision else None,
+                    "side":decision.get("side") if decision else None,
+                    "reason":None if decision else "NO_STRATEGY_PASSED",
+                    "opportunityScore":decision.get("opportunityScore") if decision else 0,
+                    "evaluatedAt":datetime.now(timezone.utc).isoformat()
+                })
+            ranked.sort(key=lambda x:float(x[1].get("opportunityScore") or 0),reverse=True)
+            NIWAT_FUTURES_STATE["lastEvaluations"]=evaluations[:100]
+            NIWAT_FUTURES_STATE["strategyHistory"]=(NIWAT_FUTURES_STATE.get("strategyHistory") or [])[-29:]+[{
+                "at":datetime.now(timezone.utc).isoformat(),"scannerFresh":bool(fresh),
+                "scannerAgeSeconds":round(age,1),"evaluated":len(rows),"qualified":len(ranked),
+                "strategyCounts":strategy_counts,
+                "topCandidates":[{"symbol":str(r.get("symbol") or "").upper(),"score":d.get("opportunityScore"),
+                                  "strategy":d.get("strategy"),"setup":d.get("strategySetup") or d.get("strategy")}
+                                 for r,d in ranked[:8]]
+            }]
+            for row,decision in ranked:
+                if len(open_rows)+entries>=int(portfolio.get("max_open_positions") or 3):
+                    break
+                symbol=str(row.get("symbol") or "").upper()
+                if not symbol.endswith("USDT") or any(p.get("symbol")==symbol for p in open_rows):
+                    continue
+                if time.time()-NIWAT_FUTURES_LAST_ENTRIES.get(symbol,0)<600:
+                    continue
+                try:
+                    price=_niwat_futures_mark_price(symbol)
+                    stop_pct=float(row.get("atrStopPct") or 0)
+                    if not math.isfinite(stop_pct) or not 0.8<=stop_pct<=2.0:
+                        continue
+                    price_tick=Decimal(str(row.get("priceTick") or "0"))
+                    if price_tick<=0:
+                        continue
+                    stop_ticks=(Decimal(str(price*(1.0-stop_pct/100.0)))/price_tick).to_integral_value(rounding=ROUND_DOWN)
+                    target_ticks=(Decimal(str(price*(1.0+2.0*stop_pct/100.0)))/price_tick).to_integral_value(rounding=ROUND_UP)
+                    stop=float(stop_ticks*price_tick)
+                    target=float(target_ticks*price_tick)
+                    risk_budget=float(portfolio["initial_capital"])*float(portfolio.get("risk_per_trade_pct") or 0.5)/100.0
+                    available=float(portfolio.get("available_margin") or 0)
+                    qty_step=float(row.get("quantityStep") or 0)
+                    min_qty=float(row.get("minQuantity") or 0)
+                    min_notional=float(row.get("minNotional") or 5)
+                    qty=_niwat_futures_size_quantity(price,stop,risk_budget,available,
+                        float(portfolio["initial_capital"]),qty_step,min_qty,min_notional)
+                    if qty<=0:
+                        continue
+                    side=str(decision.get("side") or "long").lower()
+                    if side!="long":
+                        # Short signals are not enabled until their end-to-end Futures path is separately validated.
+                        continue
+                    _sb_rpc("blessing_futures_paper_order", {
+                        "p_user_id":NIWAT_FUTURES_USER_ID,"p_symbol":symbol,"p_side":side,
+                        "p_quantity":qty,"p_price":price,"p_stop_loss":stop,"p_take_profit":target
+                    })
+                    NIWAT_FUTURES_LAST_ENTRIES[symbol]=time.time()
+                    entries+=1
+                    open_rows.append({"symbol":symbol})
+                    break
+                except Exception as exc:
+                    log.info("NIWAT Futures balanced Paper entry skipped %s (%s)",symbol,type(exc).__name__)
+        NIWAT_FUTURES_STATE.update({
+            "status":("paused" if not portfolio.get("enabled") else
+                      ("running" if fresh and funding_ready else ("stale" if not fresh else "error"))),
+            "lastCycleAt":datetime.now(timezone.utc).isoformat(),
+            "positionsChecked":checked,"entriesOpened":entries,
+            "lastError":None if funding_ready else NIWAT_FUTURES_STATE.get("fundingError"),
+            "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
+            "fundingReady":bool(funding_ready),
+            "strategy":"SELECTIVE_TREND_PULLBACK_V2","leverage":1,
+            "liveOrdersEnabled":False,"portfolioId":pid
+        })
+    except Exception as exc:
+        NIWAT_FUTURES_STATE.update({"status":"error","lastError":type(exc).__name__,
+                                   "lastCycleAt":datetime.now(timezone.utc).isoformat()})
+        log.exception("NIWAT Futures Paper cycle failed")
+    finally:
+        NIWAT_FUTURES_LOCK.release()
+
+@app.get("/niwat/futures-paper/status")
+def niwat_futures_paper_status(request: Request):
+    user=_paper_auth_user(request)
+    if str(user.get("id"))!=NIWAT_FUTURES_USER_ID:
+        raise HTTPException(status_code=403,detail="NIWAT Futures Paper is isolated to its owner")
+    portfolios=_sb_rest("blessing_futures_paper_portfolios",{
+        "select":"id,enabled,initial_capital,wallet_balance,available_margin,realized_pnl,fees_paid,funding_paid,leverage,updated_at",
+        "user_id":"eq."+NIWAT_FUTURES_USER_ID,"limit":"1"
+    }) or []
+    if not portfolios:
+        raise HTTPException(status_code=404,detail="Futures Paper portfolio not initialized")
+    p=portfolios[0]
+    positions=_sb_rest("blessing_futures_paper_positions",{
+        "select":"id,symbol,side,quantity,entry_price,mark_price,margin,stop_loss_price,take_profit_price,liquidation_price,unrealized_pnl,status,opened_at",
+        "portfolio_id":"eq."+str(p["id"]),"status":"eq.open","order":"opened_at.desc","limit":"100"
+    }) or []
+    orders=_sb_rest("blessing_futures_paper_orders",{
+        "select":"id,symbol,side,quantity,price,fee,realized_pnl,status,created_at",
+        "portfolio_id":"eq."+str(p["id"]),"order":"created_at.desc","limit":"50"
+    }) or []
+    closed_rows=_sb_rest("blessing_futures_paper_positions",{
+        "select":"id,symbol,side,realized_pnl,closed_at,close_reason",
+        "portfolio_id":"eq."+str(p["id"]),"status":"eq.closed","realized_pnl":"not.is.null",
+        "order":"closed_at.asc","limit":"5000"
+    }) or []
+    realized=float(p.get("realized_pnl") or 0)
+    fees=float(p.get("fees_paid") or 0)
+    funding=float(p.get("funding_paid") or 0)
+    unrealized=sum(float(x.get("unrealized_pnl") or 0) for x in positions)
+    equity=float(p.get("wallet_balance") or 0)+unrealized
+    funding_rows=_sb_rest("blessing_futures_paper_funding_ledger",{
+        "select":"funding_fee,funding_timestamp","portfolio_id":"eq."+str(p["id"]),
+        "funding_timestamp":"gte."+datetime(1970,1,1,tzinfo=timezone.utc).isoformat(),
+        "order":"funding_timestamp.asc","limit":"10000"
+    }) or []
+    wins=sum(1 for x in closed_rows if float(x.get("realized_pnl") or 0)>0)
+    closed=len(closed_rows)
+    bangkok_now=datetime.now(ZoneInfo("Asia/Bangkok"))
+    day_start=bangkok_now.replace(hour=0,minute=0,second=0,microsecond=0)
+    month_start=day_start.replace(day=1)
+    daily_realized=0.0
+    monthly_realized=0.0
+    daily_funding=0.0
+    monthly_funding=0.0
+    for event in funding_rows:
+        try:
+            event_at=datetime.fromisoformat(str(event.get("funding_timestamp")).replace("Z","+00:00")).astimezone(ZoneInfo("Asia/Bangkok"))
+            event_fee=float(event.get("funding_fee") or 0)
+            if event_at>=day_start:
+                daily_funding+=event_fee
+            if event_at>=month_start:
+                monthly_funding+=event_fee
+        except Exception:
+            continue
+    curve=float(p.get("initial_capital") or 0)
+    peak=curve
+    max_drawdown=0.0
+    for trade in closed_rows:
+        pnl=float(trade.get("realized_pnl") or 0)
+        try:
+            closed_at=datetime.fromisoformat(str(trade.get("closed_at")).replace("Z","+00:00"))
+            local_closed=closed_at.astimezone(ZoneInfo("Asia/Bangkok"))
+            if local_closed>=day_start:
+                daily_realized+=pnl
+            if local_closed>=month_start:
+                monthly_realized+=pnl
+        except Exception:
+            pass
+        curve+=pnl
+        peak=max(peak,curve)
+        if peak>0:
+            max_drawdown=max(max_drawdown,(peak-curve)/peak*100)
+    report={
+        "equity":equity,"netPnl":realized+unrealized-funding,
+        "realizedPnl":realized,"unrealizedPnl":unrealized,
+        "dailyRealizedNetPnl":daily_realized,"monthlyRealizedNetPnl":monthly_realized,
+        "dailyFundingPaid":daily_funding,"monthlyFundingPaid":monthly_funding,
+        "dailyNetPnl":daily_realized+unrealized-daily_funding,
+        "monthlyNetPnl":monthly_realized-monthly_funding,
+        "feesPaid":fees,"fundingPaid":funding,"fundingModel":"BINANCE_USDM_FUNDING_LEDGER",
+        "winRate":(wins/closed*100 if closed else None),"closedTrades":closed,
+        "winningTrades":wins,"openPositions":len(positions),
+        "maxClosedTradeDrawdownPct":max_drawdown,
+        "slippage":"NOT_MEASURED","drawdownBasis":"closed trades only; excludes funding and open-position excursions"
+    }
+    return {"ok":True,"mode":"paper","market":"crypto_usdm_futures","portfolio":p,"positions":positions,"orders":orders,"report":report,"strategyHistory":NIWAT_FUTURES_STATE.get("strategyHistory",[]),"lastEvaluations":NIWAT_FUTURES_STATE.get("lastEvaluations",[]),"engine":NIWAT_FUTURES_STATE,"liveOrdersEnabled":False}
+
+@app.post("/niwat/futures-paper/start")
+def niwat_futures_paper_start(request: Request):
+    user=_paper_auth_user(request)
+    if str(user.get("id"))!=NIWAT_FUTURES_USER_ID:
+        raise HTTPException(status_code=403,detail="NIWAT Futures Paper is isolated to its owner")
+    rows=_sb_rest("blessing_futures_paper_portfolios",{
+        "select":"id","user_id":"eq."+NIWAT_FUTURES_USER_ID,"limit":"1"
+    }) or []
+    if not rows:
+        raise HTTPException(status_code=404,detail="Futures Paper portfolio not initialized")
+    _sb_rest("blessing_futures_paper_portfolios",{"id":"eq."+str(rows[0]["id"])},
+             "PATCH",{"enabled":True,"updated_at":datetime.now(timezone.utc).isoformat()})
+    return {"ok":True,"enabled":True,"mode":"paper","leverage":1,"liveOrdersEnabled":False}
+
+@app.post("/niwat/futures-paper/stop")
+def niwat_futures_paper_stop(request: Request):
+    user=_paper_auth_user(request)
+    if str(user.get("id"))!=NIWAT_FUTURES_USER_ID:
+        raise HTTPException(status_code=403,detail="NIWAT Futures Paper is isolated to its owner")
+    rows=_sb_rest("blessing_futures_paper_portfolios",{
+        "select":"id","user_id":"eq."+NIWAT_FUTURES_USER_ID,"limit":"1"
+    }) or []
+    if not rows:
+        raise HTTPException(status_code=404,detail="Futures Paper portfolio not initialized")
+    _sb_rest("blessing_futures_paper_portfolios",{"id":"eq."+str(rows[0]["id"])},
+             "PATCH",{"enabled":False,"updated_at":datetime.now(timezone.utc).isoformat()})
+    return {"ok":True,"enabled":False,"message":"หยุดเปิดสถานะใหม่แล้ว; ระบบยังดูแล Stop Loss/Take Profit ของสถานะเดิม","liveOrdersEnabled":False}
+
