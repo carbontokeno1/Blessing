@@ -79,8 +79,9 @@ begin
     + coalesce((select sum(p.unrealized_pnl) from public.blessing_futures_paper_positions p where p.portfolio_id=v.id and p.status='open'),0)
     - coalesce((select sum(f.funding_fee) from public.blessing_futures_paper_funding_ledger f where f.portfolio_id=v.id and f.funding_timestamp>=date_trunc('day',now() at time zone 'Asia/Bangkok') at time zone 'Asia/Bangkok'),0)
     into daily;
+  daily:=daily-fee;
   if daily<=-(v.initial_capital*v.max_daily_loss_pct/100) then raise exception 'DAILY_LOSS_LIMIT'; end if;
-  if margin_amt+fee>v.available_margin*.8 then raise exception 'INSUFFICIENT_MARGIN_OR_RESERVE'; end if;
+  if margin_amt+fee>greatest(0,v.available_margin-(v.initial_capital*0.20)) then raise exception 'INSUFFICIENT_MARGIN_OR_20_PERCENT_INITIAL_RESERVE'; end if;
   insert into public.blessing_futures_paper_positions(portfolio_id,user_id,symbol,side,quantity,entry_price,mark_price,margin,leverage,stop_loss_price,take_profit_price,liquidation_price,entry_fee)
   values(v.id,p_user_id,p_symbol,p_side,p_quantity,p_price,p_price,margin_amt,1,p_stop_loss,p_take_profit,case when p_side='long' then p_price*.005 else p_price*1.995 end,fee) returning * into vp;
   update public.blessing_futures_paper_portfolios set available_margin=available_margin-margin_amt-fee,fees_paid=fees_paid+fee,updated_at=now() where id=v.id;
