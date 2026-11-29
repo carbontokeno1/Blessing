@@ -8750,22 +8750,21 @@ def _niwat_futures_paper_cycle():
                     stop_pct=float(row.get("atrStopPct") or 0)
                     if not math.isfinite(stop_pct) or not 0.8<=stop_pct<=2.0:
                         continue
-                    stop=price*(1.0-stop_pct/100.0)
-                    target=price*(1.0+2.0*stop_pct/100.0)
+                    price_tick=Decimal(str(row.get("priceTick") or "0"))
+                    if price_tick<=0:
+                        continue
+                    stop_ticks=(Decimal(str(price*(1.0-stop_pct/100.0)))/price_tick).to_integral_value(rounding=ROUND_DOWN)
+                    target_ticks=(Decimal(str(price*(1.0+2.0*stop_pct/100.0)))/price_tick).to_integral_value(rounding=ROUND_UP)
+                    stop=float(stop_ticks*price_tick)
+                    target=float(target_ticks*price_tick)
                     risk_budget=float(portfolio["initial_capital"])*float(portfolio.get("risk_per_trade_pct") or 0.5)/100.0
-                    qty=(risk_budget*0.995)/(price-stop)
                     available=float(portfolio.get("available_margin") or 0)
-                    # Preserve at least 20% of currently available margin after this entry.
-                    max_qty=max(0.0,(available*0.80)/(price*1.0005))
-                    qty=min(qty,max_qty)
                     qty_step=float(row.get("quantityStep") or 0)
                     min_qty=float(row.get("minQuantity") or 0)
                     min_notional=float(row.get("minNotional") or 5)
-                    if qty_step<=0:
-                        continue
-                    qty=math.floor(qty/qty_step)*qty_step
-                    qty=round(qty, max(0, min(12, int(round(-math.log10(qty_step))) if qty_step < 1 else 0)))
-                    if qty<min_qty or qty*price<min_notional or (price-stop)*qty>risk_budget:
+                    qty=_niwat_futures_size_quantity(price,stop,risk_budget,available,
+                        float(portfolio["initial_capital"]),qty_step,min_qty,min_notional)
+                    if qty<=0:
                         continue
                     side=str(decision.get("side") or "long").lower()
                     if side!="long":
