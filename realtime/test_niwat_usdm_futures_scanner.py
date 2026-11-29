@@ -183,6 +183,16 @@ class UsdmFuturesScannerTests(unittest.TestCase):
         row["btcMarketBias"]="bearish"
         self.assertIsNone(blessing_app._niwat_usdm_fast_momentum_decision(row))
 
+    def test_position_sizing_includes_entry_and_stop_exit_fees_in_risk_budget(self):
+        qty = blessing_app._niwat_futures_size_quantity(
+            price=100, stop_price=99, risk_budget=7.5,
+            available_margin=1500, initial_capital=1500,
+            quantity_step=0.01, min_quantity=0.01, min_notional=5
+        )
+        planned_loss = ((100 - 99) + (100 + 99) * 0.0005) * qty
+        self.assertGreater(qty, 0)
+        self.assertLessEqual(planned_loss, 7.5)
+
 
 if __name__ == "__main__":
     unittest.main()

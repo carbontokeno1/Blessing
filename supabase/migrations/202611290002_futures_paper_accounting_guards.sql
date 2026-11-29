@@ -120,7 +120,7 @@ begin
     end if;
 
     v_margin := v_notional; -- exactly 1x isolated simulated margin
-    v_risk := abs(p_price-p_stop_loss)*p_quantity;
+    v_risk := (abs(p_price-p_stop_loss) + (p_price+p_stop_loss)*0.0005)*p_quantity; -- includes entry and estimated stop-exit fees
     if v_risk > v.initial_capital*v.risk_per_trade_pct/100 then
       raise exception 'RISK_PER_TRADE_LIMIT';
     end if;
@@ -217,3 +217,50 @@ revoke all on function public.blessing_futures_paper_order(uuid,text,text,numeri
   from public,anon,authenticated;
 grant execute on function public.blessing_futures_paper_order(uuid,text,text,numeric,numeric,numeric,numeric)
   to service_role;
+
+
+-- Mark-to-market includes entry and estimated exit fees so equity and daily risk
+-- do not understate the cost of closing an open trade.
+create or replace function public.blessing_futures_paper_mark(
+ p_user_id uuid,p_position_id uuid,p_price numeric
+) returns jsonb
+language plpgsql security definer set search_path='' as $$
+declare
+ vp public.blessing_futures_paper_positions%rowtype;
+ reason text;
+begin
+ if p_user_id is null or p_position_id is null or p_price is null or p_price<=0 then
+  raise exception 'INVALID_MARK_PRICE';
+ end if;
+ select * into vp from public.blessing_futures_paper_positions
+  where id=p_position_id and user_id=p_user_id and status='open' for update;
+ if not found then return jsonb_build_object('ok',true,'missing',true); end if;
+ update public.blessing_futures_paper_positions
+ set mark_price=p_price,
+     unrealized_pnl=case when side='long'
+       then (p_price-entry_price)*quantity-entry_fee-(p_price*quantity*0.0005)
+       else (entry_price-p_price)*quantity-entry_fee-(p_price*quantity*0.0005)
+     end,
+     updated_at=now()
+ where id=vp.id;
+ if vp.side='long' and p_price<=vp.stop_loss_price then reason:='STOP_LOSS';
+ elsif vp.side='long' and p_price>=vp.take_profit_price then reason:='TAKE_PROFIT';
+ elsif vp.side='short' and p_price>=vp.stop_loss_price then reason:='STOP_LOSS';
+ elsif vp.side='short' and p_price<=vp.take_profit_price then reason:='TAKE_PROFIT';
+ elsif vp.side='long' and p_price<=coalesce(vp.liquidation_price,0) then reason:='LIQUIDATION';
+ elsif vp.side='short' and p_price>=coalesce(vp.liquidation_price,999999999) then reason:='LIQUIDATION';
+ end if;
+ if reason is null then
+  return jsonb_build_object('ok',true,'closed',false,'markPrice',p_price);
+ end if;
+ return public.blessing_futures_paper_order(
+  p_user_id,vp.symbol,
+  case when vp.side='long' then 'close_long' else 'close_short' end,
+  vp.quantity,p_price,null,null
+ ) || jsonb_build_object('closed',true,'closeReason',reason);
+end;
+$$;
+revoke all on function public.blessing_futures_paper_mark(uuid,uuid,numeric)
+ from public,anon,authenticated;
+grant execute on function public.blessing_futures_paper_mark(uuid,uuid,numeric)
+ to service_role;

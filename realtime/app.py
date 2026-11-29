@@ -8711,11 +8711,12 @@ def _niwat_futures_size_quantity(price, stop_price, risk_budget, available_margi
             return 0.0
         reserve = initial_d * Decimal("0.20")
         spendable = max(Decimal("0"), available_d - reserve)
-        qty_by_risk = risk_d * Decimal("0.995") / (price_d - stop_d)
+        risk_per_unit = (price_d - stop_d) + (price_d + stop_d) * Decimal("0.0005")
+        qty_by_risk = risk_d * Decimal("0.995") / risk_per_unit
         qty_by_margin = spendable / (price_d * Decimal("1.0005"))
         raw_qty = min(qty_by_risk, qty_by_margin)
         qty = (raw_qty / step_d).to_integral_value(rounding=ROUND_DOWN) * step_d
-        if qty < min_qty_d or qty * price_d < min_notional_d or (price_d - stop_d) * qty > risk_d:
+        if qty < min_qty_d or qty * price_d < min_notional_d or ((price_d - stop_d) + (price_d + stop_d) * Decimal("0.0005")) * qty > risk_d:
             return 0.0
         return float(qty)
     except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
