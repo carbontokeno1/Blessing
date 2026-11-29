@@ -8359,6 +8359,20 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
             result["cacheAgeSeconds"] = round(now - float(NIWAT_FUTURES_SCAN_CACHE["at"]), 1)
             return result
 
+        # Binance returns 418 when this server IP is temporarily banned after
+        # rate-limit violations. Do not keep hitting the endpoint every worker
+        # cycle; fail closed and honor a 15-minute circuit breaker.
+        blocked_until = float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0)
+        if now < blocked_until:
+            return {
+                "status": "source_cooldown", "provider": "Binance USD-M Futures",
+                "market": "USD_M_PERPETUAL", "scanned": 0, "evaluated": 0,
+                "candidateCount": 0, "candleErrors": 0, "candidates": [],
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+                "retryAfterSeconds": max(1, int(blocked_until - now)),
+                "error": "BINANCE_USDM_IP_COOLDOWN"
+            }
+
         base = "https://fapi.binance.com"
         def get_json(path, params=None):
             # Avoid sharing mutable Session state across candle worker threads.
@@ -8499,9 +8513,30 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
                 "scanConfig": {"minQuoteVolumeUSDT": NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME,
                                "maxPairsEvaluated": NIWAT_FUTURES_SCAN_MAX_PAIRS, "workers": 12}
             }
-            NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": payload})
+            NIWAT_FUTURES_SCAN_CACHE.update({"at": time.time(), "payload": payload, "blocked_until": 0})
             return payload
-        except Exception:
+        except requests.exceptions.HTTPError as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code in (418, 429):
+                cooldown_seconds = 900 if status_code == 418 else 120
+                blocked_until = time.time() + cooldown_seconds
+                NIWAT_FUTURES_SCAN_CACHE.update({
+                    "at": time.time(), "blocked_until": blocked_until,
+                    "payload": None
+                })
+                log.warning(
+                    "NIWAT USD-M Futures source rate-limited (HTTP %s); "
+                    "scanner paused for %s seconds to avoid extending an IP ban",
+                    status_code, cooldown_seconds
+                )
+                return {
+                    "status": "source_cooldown", "provider": "Binance USD-M Futures",
+                    "market": "USD_M_PERPETUAL", "scanned": 0, "evaluated": 0,
+                    "candidateCount": 0, "candleErrors": 0, "candidates": [],
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    "retryAfterSeconds": cooldown_seconds,
+                    "error": "BINANCE_USDM_IP_COOLDOWN"
+                }
             log.exception("NIWAT USD-M Futures scanner failed closed")
             return {
                 "status": "source_error", "provider": "Binance USD-M Futures",

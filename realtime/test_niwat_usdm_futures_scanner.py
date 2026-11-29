@@ -7,7 +7,7 @@ import app as blessing_app
 
 class UsdmFuturesScannerTests(unittest.TestCase):
     def setUp(self):
-        blessing_app.NIWAT_FUTURES_SCAN_CACHE.update({"at": 0.0, "payload": None})
+        blessing_app.NIWAT_FUTURES_SCAN_CACHE.update({"at": 0.0, "payload": None, "blocked_until": 0.0})
 
     def _fixture(self):
         now_ms = int(time.time() * 1000)
@@ -70,6 +70,22 @@ class UsdmFuturesScannerTests(unittest.TestCase):
         self.assertEqual(result["candidates"][0]["source"], "Binance USD-M Futures")
         self.assertEqual(result["candidates"][0]["quantityStep"], 0.001)
         self.assertGreater(result["evaluated"], 0)
+
+    def test_418_sets_cooldown_and_prevents_repeated_requests(self):
+        response = Mock(status_code=418)
+        error = blessing_app.requests.exceptions.HTTPError("418 banned", response=response)
+        with patch.object(blessing_app.requests, "get", side_effect=error) as get_mock:
+            first = blessing_app._niwat_usdm_futures_scanner(refresh=1)
+            self.assertEqual(first["status"], "source_cooldown")
+            self.assertEqual(first["error"], "BINANCE_USDM_IP_COOLDOWN")
+            self.assertEqual(first["candidateCount"], 0)
+            # Bypass the 20-second response cache to prove the IP circuit breaker
+            # itself prevents another network request.
+            blessing_app.NIWAT_FUTURES_SCAN_CACHE["at"] = 0.0
+            second = blessing_app._niwat_usdm_futures_scanner(refresh=1)
+            self.assertEqual(second["status"], "source_cooldown")
+            self.assertGreater(second["retryAfterSeconds"], 0)
+            get_mock.assert_called_once()
 
     def test_api_failure_fails_closed_without_candidates(self):
         def failed_get(*args, **kwargs):
