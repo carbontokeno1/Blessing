@@ -118,7 +118,9 @@ class UsdmFuturesScannerTests(unittest.TestCase):
             if table == "blessing_futures_paper_positions":
                 return []
             raise AssertionError("Unexpected table: " + table)
-        with patch.object(blessing_app, "_sb_rest", side_effect=fake_sb_rest), \\
+        with patch.object(blessing_app, "SUPABASE_URL", "https://supabase.example"), \
+             patch.object(blessing_app, "SUPABASE_SERVICE_ROLE_KEY", "test-service-key"), \
+             patch.object(blessing_app, "_sb_rest", side_effect=fake_sb_rest), \
              patch.object(blessing_app, "_niwat_usdm_futures_scanner") as scan_mock:
             blessing_app._niwat_futures_paper_cycle()
         scan_mock.assert_not_called()
