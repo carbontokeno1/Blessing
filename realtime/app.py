@@ -8342,7 +8342,7 @@ async def _niwat_futures_mark_stream():
             await asyncio.sleep(30)
             continue
         try:
-            async with websockets.connect("wss://fstream.binance.com/ws/!markPrice@arr@1s", ping_interval=60, ping_timeout=30, close_timeout=5, max_size=2**22) as ws:
+            async with websockets.connect("wss://fstream.binance.com/market/ws/!markPrice@arr@1s", ping_interval=60, ping_timeout=30, close_timeout=5, max_size=2**22) as ws:
                 while True:
                     if time.time() < float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0):
                         break
