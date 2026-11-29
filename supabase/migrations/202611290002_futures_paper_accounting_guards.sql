@@ -54,6 +54,10 @@ begin
 end;
 $$;
 revoke all on function public.blessing_futures_paper_daily_loss_guard() from public,anon,authenticated;
+drop trigger if exists blessing_futures_daily_loss_guard on public.blessing_futures_paper_positions;
+create trigger blessing_futures_daily_loss_guard
+ before insert on public.blessing_futures_paper_positions
+ for each row execute function public.blessing_futures_paper_daily_loss_guard();
 
 create or replace function public.blessing_futures_paper_order(
   p_user_id uuid,
