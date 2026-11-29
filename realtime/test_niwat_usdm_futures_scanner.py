@@ -87,6 +87,16 @@ class UsdmFuturesScannerTests(unittest.TestCase):
             self.assertGreater(second["retryAfterSeconds"], 0)
             get_mock.assert_called_once()
 
+    def test_429_sets_short_cooldown(self):
+        response = Mock(status_code=429)
+        error = blessing_app.requests.exceptions.HTTPError("429 rate limited", response=response)
+        with patch.object(blessing_app.requests, "get", side_effect=error) as get_mock:
+            result = blessing_app._niwat_usdm_futures_scanner(refresh=1)
+            self.assertEqual(result["status"], "source_cooldown")
+            self.assertEqual(result["retryAfterSeconds"], 120)
+            self.assertEqual(result["error"], "BINANCE_USDM_IP_COOLDOWN")
+            get_mock.assert_called_once()
+
     def test_api_failure_fails_closed_without_candidates(self):
         def failed_get(*args, **kwargs):
             raise TimeoutError("simulated timeout")
