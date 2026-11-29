@@ -8447,7 +8447,9 @@ def _niwat_futures_public_get(url, **kwargs):
         return response
 
 NIWAT_FUTURES_SCAN_LOCK = threading.Lock()
-NIWAT_FUTURES_SCAN_CACHE = {"at": 0.0, "payload": None}
+# Preserve the operator's known ban deadline across process restarts.
+NIWAT_FUTURES_SCAN_CACHE = {"at": 0.0, "payload": None,
+    "blocked_until": datetime(2026, 12, 2, 4, 9, 28, tzinfo=timezone.utc).timestamp()}
 NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME = 10_000_000.0
 NIWAT_FUTURES_SCAN_MAX_PAIRS = 30
 
@@ -8456,7 +8458,7 @@ def _niwat_usdm_futures_scanner(refresh: int = 0):
     now = time.time()
     with NIWAT_FUTURES_SCAN_LOCK:
         cached = NIWAT_FUTURES_SCAN_CACHE.get("payload")
-        if cached and now - float(NIWAT_FUTURES_SCAN_CACHE.get("at") or 0) < 180 and not refresh:
+        if cached and now >= float(NIWAT_FUTURES_SCAN_CACHE.get("blocked_until") or 0) and now - float(NIWAT_FUTURES_SCAN_CACHE.get("at") or 0) < 60 and not refresh:
             result = dict(cached)
             result["cacheAgeSeconds"] = round(now - float(NIWAT_FUTURES_SCAN_CACHE["at"]), 1)
             return result
