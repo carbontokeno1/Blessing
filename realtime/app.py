@@ -1988,16 +1988,18 @@ def _moderate_crypto_entry_metrics(row: dict):
         return None
     if not (Decimal("0.8") <= stop <= Decimal("2.0")):
         return None
-    if rvol < Decimal("1.0") or not (Decimal("38") <= rsi <= Decimal("74")):
+    if rvol < Decimal("1.3") or not (Decimal("38") <= rsi <= Decimal("65")):
         return None
 
     btc_bias = str(row.get("btcMarketBias") or "neutral").lower()
-    if btc_bias == "bearish":
+    if btc_bias != "bullish":
         return None
 
     trend_regime = bool(ema20 > 0 and ema50 > 0 and ema20 > ema50
                         and price >= ema20 * Decimal("0.997")
                         and m15 > Decimal("-0.05") and m60 > Decimal("-0.10"))
+    if ema20 <= 0 or price > ema20 * Decimal("1.012"):
+        return None
     setup = None
     regime = "NO_TRADE"
 
@@ -2009,7 +2011,7 @@ def _moderate_crypto_entry_metrics(row: dict):
             setup, regime = "BREAKOUT_RETEST", "BREAKOUT"
         elif (price >= ema20 and m1 > Decimal("0.03")
               and m5 > Decimal("0.08") and m15 > Decimal("0.05")
-              and rsi <= Decimal("70")):
+              and rsi <= Decimal("60")):
             setup, regime = "EMA20_MOMENTUM_CONTINUATION", "TREND"
 
     # In a range, only take a confirmed bounce from support; never buy the middle.
