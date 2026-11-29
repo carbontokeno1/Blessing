@@ -8631,6 +8631,73 @@ def _niwat_usdm_fast_momentum_decision(row: dict):
             "relativeVolume":float(rvol),"breakoutConfirmed":True}
 
 
+def _niwat_futures_selective_pullback_decision(row: dict):
+    """Selective 1m/5m/15m trend-pullback strategy for USD-M Paper only."""
+    try:
+        price=Decimal(str(row.get("price") or 0))
+        ema20=Decimal(str(row.get("ema20") or 0))
+        ema50=Decimal(str(row.get("ema50") or 0))
+        m1=Decimal(str(row.get("m1") if row.get("m1") is not None else "-999"))
+        m5=Decimal(str(row.get("m5") if row.get("m5") is not None else "-999"))
+        m15=Decimal(str(row.get("m15") if row.get("m15") is not None else "-999"))
+        m60=Decimal(str(row.get("m60") if row.get("m60") is not None else "-999"))
+        rsi=Decimal(str(row.get("rsi14") if row.get("rsi14") is not None else "0"))
+        rvol=Decimal(str(row.get("rvol") or 0))
+        spread=Decimal(str(row.get("spreadPct") or 999))
+        stop=Decimal(str(row.get("atrStopPct") or 0))
+        age=Decimal(str(row.get("candleAgeSeconds") if row.get("candleAgeSeconds") is not None else 999999))
+        volume=Decimal(str(row.get("quoteVolume24h") or 0))
+    except Exception:
+        return None
+    symbol=str(row.get("symbol") or "").upper()
+    if (price<=0 or not symbol.endswith("USDT") or row.get("source")!="Binance USD-M Futures"
+            or str(row.get("exchangeSymbol") or "").upper()!=symbol):
+        return None
+    if volume<Decimal(str(NIWAT_FUTURES_SCAN_MIN_QUOTE_VOLUME)):
+        return None
+    if not (Decimal("0")<spread<=Decimal("0.12") and Decimal("0.8")<=stop<=Decimal("1.5")):
+        return None
+    if age<0 or age>Decimal("75") or int(row.get("candleCount") or 0)<61:
+        return None
+    if str(row.get("btcMarketBias") or "neutral").lower()!="bullish":
+        return None
+    if not (ema20>ema50>0 and price>=ema20 and m60>0):
+        return None
+    # Avoid late entries: require positive but controlled 5m/15m continuation.
+    if not (Decimal("0.08")<=m5<=Decimal("1.20") and Decimal("0.15")<=m15<=Decimal("2.50")):
+        return None
+    if not (Decimal("0")<=m1<=Decimal("0.45")):
+        return None
+    if not (Decimal("48")<=rsi<=Decimal("62") and Decimal("1.10")<=rvol<=Decimal("2.80")):
+        return None
+    if not (row.get("pullbackReclaim") is True or row.get("breakoutRetest") is True):
+        return None
+    # Require expected directional movement to exceed conservative round-trip friction.
+    expected_move=max(Decimal("0"),m5)*Decimal("0.55")+max(Decimal("0"),m15)*Decimal("0.30")
+    estimated_cost=Decimal("0.30")+spread
+    if expected_move<estimated_cost*Decimal("1.75"):
+        return None
+    score=(
+        (25 if ema20>ema50 and price>=ema20 else 0)
+        +(20 if m5>=Decimal("0.15") and m15>=Decimal("0.25") else 12)
+        +(20 if row.get("pullbackReclaim") is True else 15)
+        +(15 if Decimal("1.25")<=rvol<=Decimal("2.50") else 10)
+        +(10 if spread<=Decimal("0.08") else 5)
+        +(10 if stop<=Decimal("1.20") else 5)
+    )
+    if score<75:
+        return None
+    return {
+        "decision":"PAPER_CANDIDATE","side":"long","opportunityScore":score,
+        "strategy":"SELECTIVE_TREND_PULLBACK_V2","strategySetup":"EMA20_RECLAIM_OR_BREAKOUT_RETEST",
+        "marketRegime":"BULLISH_TREND","liveEntryScore":0,
+        "liveEntryModel":"PAPER_ONLY_USDM_SELECTIVE_PULLBACK_V2",
+        "netEdgeProxyPct":float(expected_move-estimated_cost),
+        "estimatedRoundTripCostPct":float(estimated_cost),
+        "riskRewardTarget":2.0
+    }
+
+
 def _niwat_futures_size_quantity(price, stop_price, risk_budget, available_margin,
                                   initial_capital, quantity_step, min_quantity, min_notional):
     """Size a 1x isolated Paper position while preserving 20% of initial capital."""
@@ -8710,7 +8777,7 @@ def _niwat_futures_paper_cycle():
             rows=scan.get("candidates") or []
             ranked=[]
             evaluations=[]
-            strategy_counts={"TREND_PULLBACK":0,"BREAKOUT_RETEST":0,"RANGE_SUPPORT_REVERSAL":0,"FAST_MOMENTUM":0}
+            strategy_counts={"SELECTIVE_TREND_PULLBACK_V2":0}
             for row in rows:
                 symbol=str(row.get("symbol") or "").upper()
                 # Reject stale or incomplete Futures candles before any strategy can qualify.
@@ -8728,15 +8795,9 @@ def _niwat_futures_paper_cycle():
                         "opportunityScore":0,"evaluatedAt":datetime.now(timezone.utc).isoformat()
                     })
                     continue
-                decisions=[]
-                adaptive=_moderate_crypto_entry_metrics(row)
-                if adaptive and adaptive.get("decision")=="PAPER_CANDIDATE":
-                    decisions.append(adaptive)
-                fast=_niwat_usdm_fast_momentum_decision(row)
-                if fast and fast.get("decision")=="PAPER_CANDIDATE":
-                    decisions.append(fast)
-                # Choose one best-qualified setup per symbol; never stack strategies on one coin.
-                decision=max(decisions,key=lambda d:float(d.get("opportunityScore") or 0)) if decisions else None
+                # New strategy replaces the previous adaptive/momentum mix.
+                # No fallback to the old entry rules if the new setup does not qualify.
+                decision=_niwat_futures_selective_pullback_decision(row)
                 if decision:
                     strategy=str(decision.get("strategy") or "UNKNOWN")
                     strategy_counts[strategy]=strategy_counts.get(strategy,0)+1
@@ -8811,7 +8872,7 @@ def _niwat_futures_paper_cycle():
             "lastError":None if funding_ready else NIWAT_FUTURES_STATE.get("fundingError"),
             "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
             "fundingReady":bool(funding_ready),
-            "strategy":"BALANCED_MULTI_STRATEGY_USDM_PAPER","leverage":1,
+            "strategy":"SELECTIVE_TREND_PULLBACK_V2","leverage":1,
             "liveOrdersEnabled":False,"portfolioId":pid
         })
     except Exception as exc:
