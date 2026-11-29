@@ -227,11 +227,19 @@ create or replace function public.blessing_futures_paper_mark(
 language plpgsql security definer set search_path='' as $$
 declare
  vp public.blessing_futures_paper_positions%rowtype;
+ v_portfolio public.blessing_futures_paper_portfolios%rowtype;
  reason text;
 begin
  if p_user_id is null or p_position_id is null or p_price is null or p_price<=0 then
   raise exception 'INVALID_MARK_PRICE';
  end if;
+ -- Keep the global lock order consistent: portfolio first, then position.
+ select * into vp from public.blessing_futures_paper_positions
+  where id=p_position_id and user_id=p_user_id;
+ if not found then return jsonb_build_object('ok',true,'missing',true); end if;
+ select * into v_portfolio from public.blessing_futures_paper_portfolios
+  where id=vp.portfolio_id and user_id=p_user_id and mode='paper' for update;
+ if not found then raise exception 'FUTURES_PAPER_PORTFOLIO_NOT_FOUND'; end if;
  select * into vp from public.blessing_futures_paper_positions
   where id=p_position_id and user_id=p_user_id and status='open' for update;
  if not found then return jsonb_build_object('ok',true,'missing',true); end if;
