@@ -8315,7 +8315,7 @@ def th_stock_market_health():
 
 
 # NIWAT isolated Binance USD-M Futures Paper engine. This never calls broker order APIs.
-NIWAT_FUTURES_USER_ID = "309747da-da38-49b2-a0fa-474ca2b7b6b6"
+NIWAT_FUTURES_USER_ID = "62835b65-13eb-4d99-9647-c4b22bd61ef3"
 NIWAT_FUTURES_LAST_ENTRIES = {}
 NIWAT_FUTURES_STATE = {"status":"paper_only","lastCycleAt":None,"entriesOpened":0,"positionsChecked":0,"lastError":None,"strategyHistory":[],"lastEvaluations":[]}
 NIWAT_FUTURES_LOCK = threading.Lock()
