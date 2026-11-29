@@ -97,6 +97,34 @@ class UsdmFuturesScannerTests(unittest.TestCase):
             self.assertEqual(result["error"], "BINANCE_USDM_IP_COOLDOWN")
             get_mock.assert_called_once()
 
+    def test_418_honors_retry_after_header(self):
+        response = Mock(status_code=418, headers={"Retry-After": "7200"})
+        error = blessing_app.requests.exceptions.HTTPError("418 banned", response=response)
+        with patch.object(blessing_app.requests, "get", side_effect=error):
+            result = blessing_app._niwat_usdm_futures_scanner(refresh=1)
+        self.assertEqual(result["status"], "source_cooldown")
+        self.assertEqual(result["retryAfterSeconds"], 7200)
+
+    def test_disabled_portfolio_does_not_call_futures_scanner(self):
+        portfolio = {
+            "id": "portfolio-id", "enabled": False, "initial_capital": 1500,
+            "wallet_balance": 1500, "available_margin": 1500,
+            "leverage": 1, "risk_per_trade_pct": 0.5,
+            "max_daily_loss_pct": 2, "max_open_positions": 3
+        }
+        def fake_sb_rest(table, params=None, method="GET", body=None):
+            if table == "blessing_futures_paper_portfolios":
+                return [portfolio]
+            if table == "blessing_futures_paper_positions":
+                return []
+            raise AssertionError("Unexpected table: " + table)
+        with patch.object(blessing_app, "_sb_rest", side_effect=fake_sb_rest), \\
+             patch.object(blessing_app, "_niwat_usdm_futures_scanner") as scan_mock:
+            blessing_app._niwat_futures_paper_cycle()
+        scan_mock.assert_not_called()
+        self.assertEqual(blessing_app.NIWAT_FUTURES_STATE["status"], "paused")
+        self.assertEqual(blessing_app.NIWAT_FUTURES_STATE["entryBlockReason"], "PORTFOLIO_DISABLED")
+
     def test_api_failure_fails_closed_without_candidates(self):
         def failed_get(*args, **kwargs):
             raise TimeoutError("simulated timeout")
