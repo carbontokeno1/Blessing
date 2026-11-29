@@ -8804,9 +8804,11 @@ def _niwat_futures_paper_cycle():
                 except Exception as exc:
                     log.info("NIWAT Futures balanced Paper entry skipped %s (%s)",symbol,type(exc).__name__)
         NIWAT_FUTURES_STATE.update({
-            "status":"running" if portfolio.get("enabled") else "paused",
+            "status":("paused" if not portfolio.get("enabled") else
+                      ("running" if fresh and funding_ready else ("stale" if not fresh else "error"))),
             "lastCycleAt":datetime.now(timezone.utc).isoformat(),
-            "positionsChecked":checked,"entriesOpened":entries,"lastError":None,
+            "positionsChecked":checked,"entriesOpened":entries,
+            "lastError":None if funding_ready else NIWAT_FUTURES_STATE.get("fundingError"),
             "scannerFresh":bool(fresh),"scannerAgeSeconds":round(age,1),
             "fundingReady":bool(funding_ready),
             "strategy":"BALANCED_MULTI_STRATEGY_USDM_PAPER","leverage":1,
