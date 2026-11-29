@@ -20,37 +20,24 @@ async function cachedPrivateBackendGet(authorization, backendPath, timeoutMs = 2
   if (existing?.expiresAt > now && existing.payload !== undefined) {
     return json(existing.payload, existing.status, { "x-blessing-private-cache": "HIT" });
   }
-  if (existing?.promise) return existing.promise.then(result => json(result.payload, result.status, { "x-blessing-private-cache": "COALESCED" }));
-
-  const pending = (async () => {
-    const response = await fetch("https://blessing-webull-realtime-djfm.onrender.com" + backendPath, {
-      method: "GET",
-      headers: { "accept": "application/json", "authorization": authorization },
-      signal: AbortSignal.timeout(timeoutMs),
-      cache: "no-store"
-    });
-    const payload = await response.json().catch(() => ({ ok: false, message: "Backend returned invalid JSON" }));
-    if (response.ok) {
-      PRIVATE_GET_CACHE.set(cacheKey, { payload, status: response.status, expiresAt: Date.now() + 4000 });
-      if (PRIVATE_GET_CACHE.size > 500) {
-        for (const [key, value] of PRIVATE_GET_CACHE) {
-          if (!value.promise && value.expiresAt <= Date.now()) PRIVATE_GET_CACHE.delete(key);
-        }
-        while (PRIVATE_GET_CACHE.size > 500) PRIVATE_GET_CACHE.delete(PRIVATE_GET_CACHE.keys().next().value);
+  // Never share in-flight promises across Worker request contexts.
+  const response = await fetch("https://blessing-webull-realtime-djfm.onrender.com" + backendPath, {
+    method: "GET",
+    headers: { "accept": "application/json", "authorization": authorization },
+    signal: AbortSignal.timeout(timeoutMs),
+    cache: "no-store"
+  });
+  const payload = await response.json().catch(() => ({ ok: false, message: "Backend returned invalid JSON" }));
+  if (response.ok && payload.ok !== false) {
+    PRIVATE_GET_CACHE.set(cacheKey, { payload, status: response.status, expiresAt: Date.now() + 4000 });
+    if (PRIVATE_GET_CACHE.size > 500) {
+      for (const [key, value] of PRIVATE_GET_CACHE) {
+        if (value.expiresAt <= Date.now()) PRIVATE_GET_CACHE.delete(key);
       }
-    } else {
-      PRIVATE_GET_CACHE.delete(cacheKey);
+      while (PRIVATE_GET_CACHE.size > 500) PRIVATE_GET_CACHE.delete(PRIVATE_GET_CACHE.keys().next().value);
     }
-    return { payload, status: response.status };
-  })();
-  PRIVATE_GET_CACHE.set(cacheKey, { promise: pending });
-  try {
-    const result = await pending;
-    return json(result.payload, result.status, { "x-blessing-private-cache": "MISS" });
-  } catch (error) {
-    PRIVATE_GET_CACHE.delete(cacheKey);
-    throw error;
   }
+  return json(payload, response.status, { "x-blessing-private-cache": "MISS" });
 }
 
 async function isBlessingOwner(request) {
