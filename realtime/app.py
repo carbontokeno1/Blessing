@@ -1962,11 +1962,12 @@ def _binance_1m_klines(symbol: str):
 
 
 def _moderate_crypto_entry_metrics(row: dict):
-    """Adaptive regime selector for Crypto Paper only; long-only and never authorizes LIVE orders."""
+    """Adaptive Momentum Continuation V2 for Binance TH Crypto Paper; long-only, paper-only."""
     try:
         price = Decimal(str(row.get("price") or row.get("lastPrice") or "0"))
         stop = Decimal(str(row.get("atrStopPct") or "0"))
         spread = Decimal(str(row.get("spreadPct") or "999"))
+        m1 = Decimal(str(row.get("m1") if row.get("m1") is not None else "-999"))
         m5 = Decimal(str(row.get("m5") if row.get("m5") is not None else "-999"))
         m15 = Decimal(str(row.get("m15") if row.get("m15") is not None else "-999"))
         m60 = Decimal(str(row.get("m60") if row.get("m60") is not None else "-999"))
@@ -1974,73 +1975,81 @@ def _moderate_crypto_entry_metrics(row: dict):
         ema20 = Decimal(str(row.get("ema20") or "0"))
         ema50 = Decimal(str(row.get("ema50") or "0"))
         rsi = Decimal(str(row.get("rsi14") if row.get("rsi14") is not None else "50"))
-        range_width = Decimal(str(row.get("rangeWidthPct") or "0"))
         candle_age = Decimal(str(row.get("candleAgeSeconds") if row.get("candleAgeSeconds") is not None else "999999"))
     except Exception:
         return None
 
     symbol = str(row.get("symbol") or "").upper()
-    if price <= 0 or not symbol.endswith("USDT") or str(row.get("exchangeSymbol") or "").upper() != symbol:
+    if (price <= 0 or not symbol.endswith("USDT")
+            or str(row.get("exchangeSymbol") or "").upper() != symbol):
         return None
-    if candle_age > Decimal("120"):
+    # Hard execution and data-quality guards remain strict.
+    if candle_age > Decimal("90") or not (Decimal("0") < spread <= Decimal("0.25")):
         return None
-    if not (Decimal("0") < spread <= Decimal("0.30")) or not (Decimal("0.8") <= stop <= Decimal("2.0")):
+    if not (Decimal("0.8") <= stop <= Decimal("2.0")):
+        return None
+    if rvol < Decimal("1.0") or not (Decimal("38") <= rsi <= Decimal("74")):
         return None
 
     btc_bias = str(row.get("btcMarketBias") or "neutral").lower()
-    ema_gap = abs(ema20 - ema50) / price * Decimal("100") if price > 0 else Decimal("999")
-    trend_regime = bool(row.get("trendAligned") is True and ema20 > ema50
-                        and m15 > Decimal("0.08") and m60 > Decimal("0"))
-    sideways_regime = bool(ema20 > 0 and ema50 > 0 and ema_gap <= Decimal("0.25")
-                           and abs(m5) <= Decimal("0.35") and abs(m15) <= Decimal("0.60")
-                           and Decimal("0.5") <= range_width <= Decimal("3.5"))
+    if btc_bias == "bearish":
+        return None
 
-    direction = None
+    trend_regime = bool(ema20 > 0 and ema50 > 0 and ema20 > ema50
+                        and price >= ema20 * Decimal("0.997")
+                        and m15 > Decimal("-0.05") and m60 > Decimal("-0.10"))
     setup = None
     regime = "NO_TRADE"
 
-    # Trending market: wait for a confirmed pullback/reclaim instead of chasing strength.
-    if trend_regime and btc_bias != "bearish":
-        if (row.get("pullbackReclaim") is True and Decimal("44") <= rsi <= Decimal("66")
-                and Decimal("0.85") <= rvol <= Decimal("2.8")
-                and m5 > Decimal("0") and m15 > Decimal("0.08")):
-            direction, setup, regime = "long", "TREND_PULLBACK", "TREND"
+    # Enter a confirmed continuation, not an arbitrary green candle.
+    if trend_regime:
+        if row.get("pullbackReclaim") is True and m5 > Decimal("0.02"):
+            setup, regime = "TREND_PULLBACK_RECLAIM", "TREND"
+        elif row.get("breakoutRetest") is True and m5 > Decimal("0.02") and m15 > Decimal("0.05"):
+            setup, regime = "BREAKOUT_RETEST", "BREAKOUT"
+        elif (price >= ema20 and m1 > Decimal("0.03")
+              and m5 > Decimal("0.08") and m15 > Decimal("0.05")
+              and rsi <= Decimal("70")):
+            setup, regime = "EMA20_MOMENTUM_CONTINUATION", "TREND"
 
-    # Sideways market: buy only a confirmed rejection near the lower range boundary.
-    if direction is None and sideways_regime and btc_bias != "bearish":
-        if (row.get("rangeLongReversal") is True and Decimal("25") <= rsi <= Decimal("38")
-                and rvol >= Decimal("1.15") and m5 > Decimal("-0.15")):
-            direction, setup, regime = "long", "RANGE_SUPPORT_REVERSAL", "SIDEWAYS"
+    # In a range, only take a confirmed bounce from support; never buy the middle.
+    if setup is None and row.get("rangeLongReversal") is True:
+        if Decimal("25") <= rsi <= Decimal("43") and m1 > Decimal("0"):
+            setup, regime = "RANGE_SUPPORT_REVERSAL", "SIDEWAYS"
 
-    # Breakout market: require a successful retest of the former range high.
-    if direction is None and btc_bias != "bearish":
-        if (row.get("breakoutRetest") is True and m5 > Decimal("0.05")
-                and m15 > Decimal("0.10") and rsi <= Decimal("68")
-                and rvol >= Decimal("1.25")):
-            direction, setup, regime = "long", "BREAKOUT_RETEST", "BREAKOUT"
-
-    if not direction:
+    if setup is None:
         return None
 
-    expected_move = max(Decimal("0"), m5) + max(Decimal("0"), m15)
+    expected_move = max(m5, Decimal("0")) * Decimal("0.60") + max(m15, Decimal("0")) * Decimal("0.40")
     estimated_cost = Decimal("0.30") + spread
-    if expected_move < estimated_cost * Decimal("1.35"):
+    if expected_move < estimated_cost * Decimal("1.10"):
         return None
 
-    trend_points = 25 if trend_regime else 15 if sideways_regime else 10
-    confirmation_points = 25 if setup in ("TREND_PULLBACK", "BREAKOUT_RETEST") else 20
-    volume_points = min(20, int(rvol * Decimal("8")))
-    spread_points = 15 if spread <= Decimal("0.15") else 10
-    risk_points = 15 if stop <= Decimal("1.5") else 10
-    score = min(100, trend_points + confirmation_points + volume_points + spread_points + risk_points)
-    if score < 75:
+    score = 25
+    score += 20 if setup in ("TREND_PULLBACK_RECLAIM", "BREAKOUT_RETEST") else 15
+    score += min(20, int(rvol * Decimal("8")))
+    score += 15 if spread <= Decimal("0.12") else 10
+    score += 10 if stop <= Decimal("1.5") else 5
+    score += 10 if btc_bias == "bullish" else 5
+    score = min(100, score)
+    if score < 70:
         return None
 
-    return {"decision":"PAPER_CANDIDATE", "side":"long", "opportunityScore":score,
-            "liveEntryScore":0, "liveEntryModel":"PAPER_ONLY_ADAPTIVE_REGIME",
-            "strategy":setup, "marketRegime":regime,
-            "netEdgeProxyPct":float(expected_move-estimated_cost), "btcMarketBias":btc_bias,
-            "estimatedRoundTripCostPct":float(estimated_cost)}
+    return {
+        "decision": "PAPER_CANDIDATE",
+        "side": "long",
+        "opportunityScore": score,
+        "liveEntryScore": 0,
+        "liveEntryModel": "PAPER_ONLY_ADAPTIVE_MOMENTUM_CONTINUATION_V2",
+        "strategy": setup,
+        "strategyLabel": "Adaptive Momentum Continuation V2",
+        "marketRegime": regime,
+        "netEdgeProxyPct": float(expected_move - estimated_cost),
+        "btcMarketBias": btc_bias,
+        "estimatedRoundTripCostPct": float(estimated_cost),
+        "paperOnly": True,
+        "liveEntryAllowed": False,
+    }
 
 
 
@@ -2184,7 +2193,8 @@ def _crypto_three_strategy_decision(row: dict):
     if not decision:
         return None
     label = {
-        "TREND_PULLBACK": "Trend Pullback",
+        "TREND_PULLBACK_RECLAIM": "Trend Pullback Reclaim",
+        "EMA20_MOMENTUM_CONTINUATION": "EMA20 Momentum Continuation",
         "BREAKOUT_RETEST": "Breakout Retest",
         "RANGE_SUPPORT_REVERSAL": "Range Support Reversal",
     }.get(decision.get("strategy"), "Adaptive Momentum")
