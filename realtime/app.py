@@ -2998,6 +2998,34 @@ def webull_trading_account(request: Request, refresh: bool = False):
         raise HTTPException(status_code=503, detail={"code":"WEBULL_TRADING_API_NOT_READY","errorType":type(exc).__name__,"message":"ตรวจสอบ Trading API ไม่สำเร็จ; ระบบยังไม่ส่งคำสั่งซื้อขายเงินจริง"})
 
 
+@app.get("/webull/trading/portfolio")
+def webull_trading_portfolio(request: Request, account_id: str):
+    """Read only; restrict account selection to the authenticated broker account list."""
+    verified = webull_trading_account(request)
+    if account_id not in {row["accountId"] for row in verified["accounts"]}:
+        raise HTTPException(status_code=403, detail="WEBULL_ACCOUNT_NOT_AUTHORIZED")
+    try:
+        client = _webull_trade_client()
+        result = {}
+        for key, method in (
+            ("balance", client.account_v2.get_account_balance),
+            ("positions", client.account_v2.get_account_position),
+            ("openOrders", client.order_v2.get_order_open),
+        ):
+            response = method(account_id)
+            if getattr(response, "status_code", None) != 200:
+                raise HTTPException(status_code=502, detail={"code":"WEBULL_PORTFOLIO_READ_FAILED","section":key})
+            result[key] = response.json()
+        return {"ok": True, "provider":"Webull", "readOnly":True,
+                "liveOrderExecutionEnabled":False,
+                "checkedAt":datetime.now(timezone.utc).isoformat(), **result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.warning("Webull portfolio read failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="WEBULL_PORTFOLIO_NOT_READY")
+
+
 @app.get("/webull/trading/readiness")
 def webull_trading_readiness(request: Request):
     """Owner-only readiness report; never sends broker orders."""
