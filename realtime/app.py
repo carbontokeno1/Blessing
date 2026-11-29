@@ -2646,6 +2646,21 @@ async def health():
     return {"ok": True, "service": "blessing-webull-bridge"}
 
 
+@app.get("/health/database")
+def database_health():
+    """Read-only readiness probe; never expose credentials, rows or upstream errors."""
+    from fastapi.responses import JSONResponse
+    headers = {"Cache-Control": "no-store"}
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return JSONResponse({"ok": False, "database": "not_configured"}, status_code=503, headers=headers)
+    try:
+        for table in ("blessing_worker_leases", "blessing_owner_auto_trade_control"):
+            _sb_rest(table, {"select": "*", "limit": "1"})
+    except Exception:
+        return JSONResponse({"ok": False, "database": "read_failed"}, status_code=503, headers=headers)
+    return JSONResponse({"ok": True, "database": "read_ok"}, headers=headers)
+
+
 @app.get("/admin/system-health")
 def admin_system_health(request: Request):
     _binance_th_owner_auth(request)
