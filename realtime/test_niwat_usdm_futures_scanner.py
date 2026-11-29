@@ -114,7 +114,7 @@ class UsdmFuturesScannerTests(unittest.TestCase):
             "symbol":"BTCUSDT","exchangeSymbol":"BTCUSDT",
             "source":"Binance USD-M Futures","price":101.0,
             "quoteVolume24h":25000000,"ema20":100.8,"ema50":100.2,
-            "m1":0.12,"m5":0.35,"m15":0.65,"m60":1.1,
+            "m1":0.12,"m5":0.70,"m15":1.20,"m60":1.1,
             "rsi14":55,"rvol":1.7,"spreadPct":0.06,
             "atrStopPct":1.0,"candleAgeSeconds":12,"candleCount":65,
             "btcMarketBias":"bullish","pullbackReclaim":True,"breakoutRetest":False
